@@ -2,6 +2,31 @@
 
 App en Rust para modelar y pintar assets 3D simples.
 
+## Estructura del repositorio (workspace)
+Un solo repositorio con un **workspace de Cargo** y dos tipos de piezas:
+- **`apps/`**: programas que se ejecutan (tienen `main()`).
+- **`crates/`**: bibliotecas reutilizables (todavía ninguna; nacerán en las fases 2-4).
+
+```
+Simplified/
+├── Cargo.toml                      ← workspace: lista de miembros
+├── Cargo.lock                      ← uno solo para todo el workspace
+├── AGENTS.md
+├── LICENSE
+├── simplified_proyectos/           ← proyectos .glb (ignorada por git)
+├── apps/
+│   └── simplified-modeler/         ← la app actual
+│       ├── Cargo.toml
+│       └── src/main.rs
+└── crates/                         ← (futuro) simplified-core, -geometry, -io, ...
+```
+
+Reglas del workspace:
+- `cargo build`, `cargo test`, `cargo clippy` y `cargo run` se ejecutan **desde la raíz** y afectan a todos los miembros; hay un solo `target/`.
+- El paquete es `simplified-modeler` pero el ejecutable sigue siendo `simplified` (`[[bin]] name = "simplified"`), así que la ruta no cambia: `target/debug/simplified`.
+- `default-members = ["apps/simplified-modeler"]` para que `cargo run` arranque el modelador sin elegir paquete.
+- Lo que es ventana, botón o "dónde guardo" se queda en la app; lo que es dato, cálculo o formato irá a un crate.
+
 ## Estado actual
 - 8 tipos de forma: Cubo, Cuboide, Pirámide Cuadrada, Esfera, Cilindro, Cono, Cápsula, Plano (Pirámide Triangular eliminada)
 - Múltiples formas independientes en la escena, cada una con su propio nombre, posición y texturas
@@ -57,7 +82,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Scroll vertical en todas las pestañas
 
 ## UI - Pestaña Proyecto
-- Guardar y cargar proyectos como un solo `.glb` en `simplified_proyectos/<nombre>.glb` dentro de la carpeta del programa (`env!("CARGO_MANIFEST_DIR")`)
+- Guardar y cargar proyectos como un solo `.glb` en `simplified_proyectos/<nombre>.glb`, en la **raíz del repositorio** (un nivel por encima de `apps/simplified-modeler`)
 - Nombre de proyecto editable (se sanitiza para el nombre de archivo)
 - "Guardar cambios" sobrescribe el mismo `.glb`
 - Ocultar es temporal: al guardar (manual o autosave) y al abrir un proyecto se llama a `hacer_visible_todo`, así que `oculta` nunca se persiste
@@ -117,8 +142,8 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
-- **Nombre**: paquete `modelador3d` → `simplified`; el binario pasa a ser `target/debug/simplified`.
-- **Proyectos**: `proyectos_dir()` = `env!("CARGO_MANIFEST_DIR")/simplified_proyectos`; ya no se usa el Escritorio. La carpeta `simplified_proyectos/` está en `.gitignore`.
+- **Nombre**: paquete `modelador3d` → `simplified`, luego `simplified-modeler`; el binario sigue siendo `target/debug/simplified`.
+- **Proyectos**: `proyectos_dir()` = `env!("CARGO_MANIFEST_DIR")/../../simplified_proyectos` (desde `apps/simplified-modeler` sube a la raíz del repo); ya no se usa el Escritorio. La carpeta `simplified_proyectos/` está en `.gitignore`.
 - **Ocultar**: `oculta` no se persiste; `hacer_visible_todo()` se llama al guardar (manual y autosave) y en `aplicar_proyecto`.
 - **Lienzo**: el pintado exige botón izquierdo (`pointer.primary_down()`); el clic derecho solo usa el gotero (antes pintaba y luego copiaba el color recién pintado).
 - **Resolución**: `redimensionar_pixeles` escala proporcionalmente (vecino más cercano) en vez de recortar/estirar la esquina; al cambiar resolución el hilo 3D recrea las texturas de **todas** las formas (antes solo la activa, dejando el resto con textura de tamaño viejo).
@@ -126,7 +151,7 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - **Limpieza**: eliminado `colores_ini` (código muerto); la etiqueta "Nombre:" usa la traducción (`self.tx().nombre`).
 - **Limpieza de código (2ª pasada)**: `cargo fmt` en todo el archivo; `ui_forma` deduplicado con `param_f32()` y `param_segmentos()` (una fila de parámetro en vez de copiarla para cada tipo); selector de material en bucle; eliminados los campos muertos `activa_dirty` y `nuevo_tex_size` (se escribían pero nunca se leían); `cargo clippy` sin avisos; mapa del archivo en la cabecera (`//!`) y banners de sección para Geometría y Persistencia.
 
-## Plan del ecosistema Simplified (decidido, pendiente de ejecutar)
+## Plan del ecosistema Simplified (decidido, en ejecución)
 - Un solo repositorio (monorepo) con un **workspace** de Cargo y dos aplicaciones.
 - Crates previstos: `simplified-core`, `simplified-geometry`, `simplified-render`, `simplified-materials`, `simplified-io`, `simplified-animation`; apps `simplified-modeler` (la actual) y `simplified-animator` (futura).
 - Regla: `core` y `geometry` no dependen de egui ni de kiss3d (solo datos y funciones puras) para que ambas apps los compartan.
@@ -134,3 +159,11 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Lo avanzado es siempre "ignorable": oculto por defecto, pero el dato se guarda.
 - Migración incremental: primero mover (workspace), después extraer crates, sin reescribir; cada fase termina con `cargo test` en verde.
 - Próximo paso técnico pendiente: decidir cómo conviven el pintado por cara (actual) y los pesos de huesos por vértice (animación) antes de empezar `simplified-animation`.
+
+## Fase 1 completada: workspace
+- `Cargo.toml` de la raíz: `[workspace] resolver = "3"`, `members = ["apps/simplified-modeler"]`, `default-members = ["apps/simplified-modeler"]`.
+- Movido con `git mv` (conserva historial): `src/` → `apps/simplified-modeler/src/` y `Cargo.toml` → `apps/simplified-modeler/Cargo.toml`.
+- `apps/simplified-modeler/Cargo.toml`: paquete renombrado a `simplified-modeler`, con `[[bin]] name = "simplified"` para no cambiar la ruta del ejecutable.
+- `proyectos_dir()` sube dos niveles (`CARGO_MANIFEST_DIR/../..`) para seguir usando `Simplified/simplified_proyectos`; `mi_proyecto.glb` y `prueba.glb` siguen ahí.
+- Sin cambios de lógica: build, clippy (0 avisos) y los 6 tests pasan desde la raíz.
+- Las carpetas `crates/` y `apps/simplified-animator/` **no** se crean vacías: cada crate nacerá con contenido real en su fase.

@@ -1023,15 +1023,17 @@ fn redimensionar_pixeles(pixeles: &mut [Vec<u8>], old_size: usize, new_size: usi
     }
 }
 
-/// Carpeta donde se guardan los proyectos: `simplified_proyectos`, dentro de
-/// la carpeta del programa (la que contiene `Cargo.toml`).
+/// Carpeta donde se guardan los proyectos: `simplified_proyectos`, en la raíz
+/// del repositorio.
 ///
-/// `env!("CARGO_MANIFEST_DIR")` se resuelve al compilar y deja escrita esa
-/// ruta dentro del ejecutable. Es cómodo mientras se trabaja en este equipo;
-/// si algún día se distribuye el programa a otra máquina, habrá que cambiar
-/// esto por una carpeta junto al ejecutable.
+/// `env!("CARGO_MANIFEST_DIR")` se resuelve al compilar y deja escrita la ruta
+/// del crate (`apps/simplified-modeler`). Subiendo dos niveles (`../..`) se
+/// llega a la raíz del workspace, donde vive la carpeta de proyectos.
 fn proyectos_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("simplified_proyectos")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("simplified_proyectos")
 }
 
 fn sanitize_filename(s: &str) -> String {
