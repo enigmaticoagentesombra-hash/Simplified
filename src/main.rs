@@ -886,7 +886,7 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new(_colores_ini: &[[u8; 4]; 6], tex_size: usize, paleta: [[u8; 4]; 8]) -> Self {
+    fn new(tex_size: usize, paleta: [[u8; 4]; 8]) -> Self {
         let forma = FormaData::new(FormaTipo::Cubo, tex_size, "Forma 1".into());
         Self {
             formas: vec![forma],
@@ -941,13 +941,21 @@ impl SharedState {
     }
 }
 
+/// Cambia el tamaño de todas las caras (8×8 → 32×32, etc.) sin deformarlas:
+/// cada píxel de origen se estira o se encoge de forma proporcional
+/// ("vecino más cercano", el método clásico de pixel-art).
 fn redimensionar_pixeles(pixeles: &mut [Vec<u8>], old_size: usize, new_size: usize) {
+    if old_size == new_size || old_size == 0 || new_size == 0 {
+        return;
+    }
     for cara in pixeles.iter_mut() {
         let mut nuevos = vec![0u8; new_size * new_size * 4];
         for y in 0..new_size {
+            // Regla de tres: la fila/columna de destino se lleva a su
+            // equivalente en la imagen original.
+            let oy = (y * old_size / new_size).min(old_size - 1);
             for x in 0..new_size {
-                let oy = y.min(old_size - 1);
-                let ox = x.min(old_size - 1);
+                let ox = (x * old_size / new_size).min(old_size - 1);
                 let src = (oy * old_size + ox) * 4;
                 let dst = (y * new_size + x) * 4;
                 nuevos[dst..dst + 4].copy_from_slice(&cara[src..src + 4]);
@@ -1453,14 +1461,6 @@ fn listar_proyectos() -> Vec<String> {
 }
 
 fn main() {
-    let colores_ini: [[u8; 4]; 6] = [
-        [255, 100, 100, 255],
-        [100, 255, 100, 255],
-        [100, 100, 255, 255],
-        [255, 255, 100, 255],
-        [255, 100, 255, 255],
-        [100, 255, 255, 255],
-    ];
     let paleta_ini: [[u8; 4]; 8] = [
         [0, 0, 0, 255],
         [255, 0, 0, 255],
@@ -1472,7 +1472,7 @@ fn main() {
         [255, 255, 255, 255],
     ];
 
-    let state = Arc::new(Mutex::new(SharedState::new(&colores_ini, 8, paleta_ini)));
+    let state = Arc::new(Mutex::new(SharedState::new(8, paleta_ini)));
     let state_3d = state.clone();
 
     // El hilo 3D vive en segundo plano mientras la app esté abierta.
@@ -1852,7 +1852,9 @@ impl UiApp {
                 let px = ((pos.x - resp.rect.min.x) / celda) as usize;
                 let py = ((pos.y - resp.rect.min.y) / celda) as usize;
                 if px < tex_size && py < tex_size {
-                    let is_painting = ui.input(|i| i.pointer.any_down());
+                    // Pintar solo con el botón IZQUIERDO. Con el derecho se
+                    // usa el gotero, y no debe pintar por el camino.
+                    let is_painting = ui.input(|i| i.pointer.primary_down());
                     ui.label(format!("{} ({}, {})", self.tx().pixel, px, py));
 
                     let center = egui::pos2(
@@ -2136,7 +2138,7 @@ impl UiApp {
             }
 
             ui.horizontal(|ui| {
-                ui.label("Nombre:");
+                ui.label(self.tx().nombre);
                 ui.text_edit_singleline(&mut forma.nombre);
             });
 
@@ -3159,39 +3161,37 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
             }
         }
 
-        // Texture updates for active shape
-        let a = state_.forma_activa;
-        if a < shape_groups.len() {
-            let sg = &mut shape_groups[a];
-            let f = &state_.formas[a];
-            if state_.dirty || state_.res_dirty {
-                match f.tipo {
-                    FormaTipo::Cubo | FormaTipo::Cuboide | FormaTipo::PirCuadrada
-                    | FormaTipo::Cilindro | FormaTipo::Cono => {
-                        if state_.res_dirty {
-                            sg.textures.clear();
-                            for i in 0..sg.nodes.len() {
-                                let tex = crear_textura(&f.pixeles[i], state_.tex_size);
-                                sg.nodes[i].set_texture(tex.clone());
-                                sg.nodes[i].set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                                sg.textures.push(tex);
-                            }
-                        } else if state_.dirty {
-                            for i in 0..sg.textures.len() {
-                                subir_textura(&sg.textures[i], &f.pixeles[i], state_.tex_size);
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(node) = sg.nodes.first_mut() {
-                            let tex = crear_textura(&f.pixeles[0], state_.tex_size);
-                            node.set_texture(tex);
-                        }
-                    }
+        // Cambio de resolución (8/16/32): las imágenes de TODAS las formas
+        // cambiaron de tamaño, así que hay que recrear sus texturas en la GPU.
+        // Si solo se hiciera la de la forma activa, las demás quedarían con una
+        // textura de tamaño antiguo y se corromperían al pintarlas luego.
+        if state_.res_dirty {
+            for i in 0..shape_groups.len() {
+                let f = &state_.formas[i];
+                let sg = &mut shape_groups[i];
+                sg.textures.clear();
+                for j in 0..sg.nodes.len() {
+                    let idx = j.min(f.pixeles.len() - 1);
+                    let tex = crear_textura(&f.pixeles[idx], state_.tex_size);
+                    sg.nodes[j].set_texture(tex.clone());
+                    sg.nodes[j].set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
+                    sg.textures.push(tex);
                 }
-                state_.dirty = false;
-                state_.res_dirty = false;
             }
+            state_.res_dirty = false;
+        }
+
+        // Pintar: se sube la imagen de la forma activa a su textura ya creada
+        // (todas las formas tienen textura, sea cual sea su tipo).
+        let a = state_.forma_activa;
+        if state_.dirty && a < shape_groups.len() {
+            let f = &state_.formas[a];
+            let sg = &mut shape_groups[a];
+            for j in 0..sg.textures.len() {
+                let idx = j.min(f.pixeles.len() - 1);
+                subir_textura(&sg.textures[j], &f.pixeles[idx], state_.tex_size);
+            }
+            state_.dirty = false;
         }
 
         // Highlight active shape (cyan edges) and selected face (white edges)
@@ -3265,8 +3265,7 @@ mod tests {
     #[test]
     fn roundtrip_glb() {
         let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
-        let colores: [[u8; 4]; 6] = [[128, 128, 128, 255]; 6];
-        let mut state = SharedState::new(&colores, 8, paleta);
+        let mut state = SharedState::new(8, paleta);
         state.formas[0].nombre = "Cubo pintado".into();
         state.formas[0].posicion = [0.5, -1.0, 2.0];
         state.formas[0].rotacion = [0.2, 0.5, -0.3];
@@ -3329,8 +3328,7 @@ mod tests {
     #[test]
     fn exportar_grupos_como_jerarquia() {
         let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
-        let colores: [[u8; 4]; 6] = [[128, 128, 128, 255]; 6];
-        let mut state = SharedState::new(&colores, 8, paleta);
+        let mut state = SharedState::new(8, paleta);
         state.formas.push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
 
         let g = state.crear_grupo();
@@ -3365,8 +3363,7 @@ mod tests {
     #[test]
     fn proyecto_se_abre_todo_visible() {
         let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
-        let colores: [[u8; 4]; 6] = [[128, 128, 128, 255]; 6];
-        let mut state = SharedState::new(&colores, 8, paleta);
+        let mut state = SharedState::new(8, paleta);
         state.formas[0].oculta = true;
 
         let dir = std::env::temp_dir().join("simplified3d_test");
@@ -3379,6 +3376,40 @@ mod tests {
 
         aplicar_proyecto(&mut state, data, "x".into(), path);
         assert!(!state.formas[0].oculta, "al abrir todo debe verse");
+    }
+
+    #[test]
+    fn redimensionar_escala_proporcional() {
+        // Imagen 2×2: rojo verde / azul blanco
+        let mut pixeles = vec![vec![
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ]];
+        redimensionar_pixeles(&mut pixeles, 2, 4);
+        let c = &pixeles[0];
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [c[i], c[i + 1], c[i + 2], c[i + 3]]
+        };
+        // Al duplicar, cada píxel de origen ocupa un bloque 2×2.
+        for (x, y) in [(0, 0), (1, 1)] {
+            assert_eq!(px(x, y), [255, 0, 0, 255], "rojo en ({x},{y})");
+        }
+        for (x, y) in [(2, 0), (3, 1)] {
+            assert_eq!(px(x, y), [0, 255, 0, 255], "verde en ({x},{y})");
+        }
+        for (x, y) in [(0, 2), (1, 3)] {
+            assert_eq!(px(x, y), [0, 0, 255, 255], "azul en ({x},{y})");
+        }
+        for (x, y) in [(2, 2), (3, 3)] {
+            assert_eq!(px(x, y), [255, 255, 255, 255], "blanco en ({x},{y})");
+        }
+
+        // Y al reducir de nuevo a 2×2 se conservan las esquinas.
+        redimensionar_pixeles(&mut pixeles, 4, 2);
+        let c = &pixeles[0];
+        assert_eq!(&c[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&c[12..16], &[255, 255, 255, 255]);
     }
 
     #[test]

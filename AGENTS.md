@@ -110,7 +110,26 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Texturas embebidas como PNG en el chunk BIN; las imágenes NO se voltean (convención glTF: v=0 arriba)
 - El estado editable completo (`ProjectData` con `formas`/pixeles) viaja en `extras` del GLB para poder reabrir y editar
 - Formato GLB v2: header 12B + chunk JSON (padding espacios) + chunk BIN (padding ceros); índices u32, componentes f32; el length total del header debe ser `as u32`
-- Test `roundtrip_glb` verifica exportar→importar y validez del header; `mallas_validas` verifica índices, normales unitarias y sin triángulos degenerados
+- Test `roundtrip_glb` verifica exportar→importar y validez del header; `mallas_validas` verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
 kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json
+
+## Correcciones recientes (dic 2026)
+- **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
+- **Nombre**: paquete `modelador3d` → `simplified`; el binario pasa a ser `target/debug/simplified`.
+- **Proyectos**: `proyectos_dir()` = `env!("CARGO_MANIFEST_DIR")/simplified_proyectos`; ya no se usa el Escritorio. La carpeta `simplified_proyectos/` está en `.gitignore`.
+- **Ocultar**: `oculta` no se persiste; `hacer_visible_todo()` se llama al guardar (manual y autosave) y en `aplicar_proyecto`.
+- **Lienzo**: el pintado exige botón izquierdo (`pointer.primary_down()`); el clic derecho solo usa el gotero (antes pintaba y luego copiaba el color recién pintado).
+- **Resolución**: `redimensionar_pixeles` escala proporcionalmente (vecino más cercano) en vez de recortar/estirar la esquina; al cambiar resolución el hilo 3D recrea las texturas de **todas** las formas (antes solo la activa, dejando el resto con textura de tamaño viejo).
+- **Texturas al pintar**: se hace `tex_sub_image2d` sobre la textura existente para todos los tipos (antes esfera/cápsula/plano creaban una textura nueva por fotograma, fugando memoria).
+- **Limpieza**: eliminado `colores_ini` (código muerto); la etiqueta "Nombre:" usa la traducción (`self.tx().nombre`).
+
+## Plan del ecosistema Simplified (decidido, pendiente de ejecutar)
+- Un solo repositorio (monorepo) con un **workspace** de Cargo y dos aplicaciones.
+- Crates previstos: `simplified-core`, `simplified-geometry`, `simplified-render`, `simplified-materials`, `simplified-io`, `simplified-animation`; apps `simplified-modeler` (la actual) y `simplified-animator` (futura).
+- Regla: `core` y `geometry` no dependen de egui ni de kiss3d (solo datos y funciones puras) para que ambas apps los compartan.
+- Animación **por huesos** (rig + skinning), exportable en glTF (`skins` + `animations`), con animaciones prefabricadas como modo fácil.
+- Lo avanzado es siempre "ignorable": oculto por defecto, pero el dato se guarda.
+- Migración incremental: primero mover (workspace), después extraer crates, sin reescribir; cada fase termina con `cargo test` en verde.
+- Próximo paso técnico pendiente: decidir cómo conviven el pintado por cara (actual) y los pesos de huesos por vértice (animación) antes de empezar `simplified-animation`.
