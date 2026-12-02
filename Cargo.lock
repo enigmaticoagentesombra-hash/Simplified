@@ -3854,6 +3854,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "simplified-geometry"
+version = "0.2.0"
+
+[[package]]
 name = "simplified-modeler"
 version = "0.2.0"
 dependencies = [
@@ -3863,6 +3867,7 @@ dependencies = [
  "kiss3d",
  "serde",
  "serde_json",
+ "simplified-geometry",
 ]
 
 [[package]]
