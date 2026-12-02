@@ -4,5 +4,7 @@ members = [
     "apps/simplified-modeler",
     "crates/simplified-geometry",
     "crates/simplified-core",
+    "crates/simplified-io",
+    "crates/simplified-materials",
 ]
 default-members = ["apps/simplified-modeler"]

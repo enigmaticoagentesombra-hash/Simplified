@@ -1,0 +1,8 @@
+[package]
+name = "simplified-materials"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+simplified-core = { path = "../simplified-core" }
+kiss3d = "0.36"

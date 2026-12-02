@@ -1,0 +1,648 @@
+//! Lectura y escritura de proyectos Simplified en formato `.glb`.
+//!
+//! El archivo `.glb` es un glTF 2.0 binario: la escena visible (mallas,
+//! materiales y texturas) para abrirlo en Blender/Unity, más un bloque
+//! `extras` con el estado completo del editor (píxeles, grupos, parámetros)
+//! para poder seguir editando al reabrirlo.
+//!
+//! Este crate solo conoce el formato y el modelo de datos (`simplified-core`);
+//! no sabe nada de ventanas ni de botones.
+
+use serde::{Deserialize, Serialize};
+use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma};
+use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectData {
+    pub formas: Vec<FormaData>,
+    pub forma_activa: usize,
+    pub tex_size: usize,
+    pub paleta: [[u8; 4]; 8],
+    pub fill_color: [u8; 4],
+    #[serde(default)]
+    pub grupos: Vec<GrupoData>,
+}
+
+pub fn sanitize_filename(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn push_buffer_view(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<serde_json::Value>,
+    data: &[u8],
+    target: Option<u32>,
+) -> usize {
+    while !buffer.len().is_multiple_of(4) {
+        buffer.push(0);
+    }
+    let offset = buffer.len();
+    buffer.extend_from_slice(data);
+    let mut view = serde_json::json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": data.len(),
+    });
+    if let Some(t) = target {
+        view["target"] = serde_json::json!(t);
+    }
+    views.push(view);
+    views.len() - 1
+}
+
+fn push_accessor(
+    accessors: &mut Vec<serde_json::Value>,
+    view: usize,
+    component_type: u32,
+    count: usize,
+    ty: &str,
+    min: Option<[f32; 3]>,
+    max: Option<[f32; 3]>,
+) -> usize {
+    let mut acc = serde_json::json!({
+        "bufferView": view,
+        "componentType": component_type,
+        "count": count,
+        "type": ty,
+    });
+    if let (Some(mi), Some(ma)) = (min, max) {
+        acc["min"] = serde_json::json!([mi[0], mi[1], mi[2]]);
+        acc["max"] = serde_json::json!([ma[0], ma[1], ma[2]]);
+    }
+    accessors.push(acc);
+    accessors.len() - 1
+}
+
+fn add_png_image(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<serde_json::Value>,
+    images: &mut Vec<serde_json::Value>,
+    pixeles: &[u8],
+    tex_size: u32,
+    nombre: &str,
+) -> Result<usize, String> {
+    let img = image::RgbaImage::from_raw(tex_size, tex_size, pixeles.to_vec())
+        .ok_or_else(|| "textura inválida".to_string())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    let png = cursor.into_inner();
+    let view = push_buffer_view(buffer, views, &png, None);
+    images.push(serde_json::json!({
+        "bufferView": view,
+        "mimeType": "image/png",
+        "name": nombre,
+    }));
+    Ok(images.len() - 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_material_gltf(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<serde_json::Value>,
+    images: &mut Vec<serde_json::Value>,
+    textures: &mut Vec<serde_json::Value>,
+    materials: &mut Vec<serde_json::Value>,
+    pixeles: &[u8],
+    tex_size: u32,
+    nombre: &str,
+    material: MaterialTipo,
+    transparencia: f32,
+) -> Result<usize, String> {
+    let img = add_png_image(buffer, views, images, pixeles, tex_size, nombre)?;
+    let tex = textures.len();
+    textures.push(serde_json::json!({ "source": img, "sampler": 0 }));
+    let (metallic, roughness) = material.factor_pgr();
+    let alpha = (1.0 - transparencia).clamp(0.0, 1.0);
+    let mut pbr = serde_json::json!({
+        "baseColorTexture": { "index": tex },
+        "metallicFactor": metallic,
+        "roughnessFactor": roughness,
+    });
+    if transparencia > 0.0 {
+        pbr["baseColorFactor"] = serde_json::json!([1.0, 1.0, 1.0, alpha]);
+    }
+    let mut mtl = serde_json::json!({
+        "name": nombre,
+        "pbrMetallicRoughness": pbr,
+    });
+    if transparencia > 0.0 {
+        mtl["alphaMode"] = serde_json::json!("BLEND");
+    }
+    let mat = materials.len();
+    materials.push(mtl);
+    Ok(mat)
+}
+
+fn normal_de_cara(v: &[[f32; 3]]) -> [f32; 3] {
+    let (a, b, c) = (v[0], v[1], v[2]);
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [
+        u[1] * w[2] - u[2] * w[1],
+        u[2] * w[0] - u[0] * w[2],
+        u[0] * w[1] - u[1] * w[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+    [n[0] / len, n[1] / len, n[2] / len]
+}
+
+fn euler_a_quaternion(roll: f32, pitch: f32, yaw: f32) -> [f32; 4] {
+    let (sr, cr) = (roll * 0.5).sin_cos();
+    let (sp, cp) = (pitch * 0.5).sin_cos();
+    let (sy, cy) = (yaw * 0.5).sin_cos();
+    [
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ]
+}
+
+fn add_primitive_gltf(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<serde_json::Value>,
+    accessors: &mut Vec<serde_json::Value>,
+    positions: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    normals: &[[f32; 3]],
+    indices: &[u32],
+) -> Result<serde_json::Value, String> {
+    let mut pos_bytes = Vec::new();
+    for p in positions {
+        for c in p {
+            pos_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut uv_bytes = Vec::new();
+    for uv in uvs {
+        for c in uv {
+            uv_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut nor_bytes = Vec::new();
+    for n in normals {
+        for c in n {
+            nor_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut idx_bytes = Vec::new();
+    for i in indices {
+        idx_bytes.extend_from_slice(&i.to_le_bytes());
+    }
+    let view_pos = push_buffer_view(buffer, views, &pos_bytes, Some(34962));
+    let view_uv = push_buffer_view(buffer, views, &uv_bytes, Some(34962));
+    let view_nor = push_buffer_view(buffer, views, &nor_bytes, Some(34962));
+    let view_idx = push_buffer_view(buffer, views, &idx_bytes, Some(34963));
+    let mut min = [f32::MAX; 3];
+    let mut max = [f32::MIN; 3];
+    for p in positions {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    let a_pos = push_accessor(
+        accessors,
+        view_pos,
+        5126,
+        positions.len(),
+        "VEC3",
+        Some(min),
+        Some(max),
+    );
+    let a_uv = push_accessor(accessors, view_uv, 5126, uvs.len(), "VEC2", None, None);
+    let a_nor = push_accessor(accessors, view_nor, 5126, normals.len(), "VEC3", None, None);
+    let a_idx = push_accessor(
+        accessors,
+        view_idx,
+        5125,
+        indices.len(),
+        "SCALAR",
+        None,
+        None,
+    );
+    Ok(serde_json::json!({
+        "attributes": {
+            "POSITION": a_pos,
+            "NORMAL": a_nor,
+            "TEXCOORD_0": a_uv,
+        },
+        "indices": a_idx,
+        "mode": 4,
+    }))
+}
+
+pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, String> {
+    let tex_size = proyecto.tex_size as u32;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut views: Vec<serde_json::Value> = Vec::new();
+    let mut accessors: Vec<serde_json::Value> = Vec::new();
+    let mut images: Vec<serde_json::Value> = Vec::new();
+    let mut textures: Vec<serde_json::Value> = Vec::new();
+    let mut materials: Vec<serde_json::Value> = Vec::new();
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut meshes: Vec<serde_json::Value> = Vec::new();
+    let mut scene_nodes: Vec<u32> = Vec::new();
+    // Índice del nodo glTF de cada forma, en el mismo orden que `state.formas`.
+    let mut nodos_de_forma: Vec<u32> = Vec::new();
+
+    for forma in &proyecto.formas {
+        let base = sanitize_filename(&forma.nombre);
+        let mut prims: Vec<serde_json::Value> = Vec::new();
+        match forma.tipo {
+            FormaTipo::Esfera
+            | FormaTipo::Cilindro
+            | FormaTipo::Cono
+            | FormaTipo::Capsula
+            | FormaTipo::Plano => {
+                let mallas = mallas_forma(forma).ok_or_else(|| "forma sin malla".to_string())?;
+                for (i, malla) in mallas.iter().enumerate() {
+                    let nombre_mtl = if mallas.len() > 1 {
+                        format!("{}_face_{}", base, i)
+                    } else {
+                        base.clone()
+                    };
+                    let mat = add_material_gltf(
+                        &mut buffer,
+                        &mut views,
+                        &mut images,
+                        &mut textures,
+                        &mut materials,
+                        &forma.pixeles[i.min(forma.pixeles.len() - 1)],
+                        tex_size,
+                        &nombre_mtl,
+                        forma.material,
+                        forma.transparencia,
+                    )?;
+                    if forma.tipo == FormaTipo::Plano {
+                        materials[mat]["doubleSided"] = serde_json::json!(true);
+                    }
+                    let mut prim = add_primitive_gltf(
+                        &mut buffer,
+                        &mut views,
+                        &mut accessors,
+                        &malla.pos,
+                        &malla.uvs,
+                        &malla.normals,
+                        &malla.indices,
+                    )?;
+                    prim["material"] = serde_json::json!(mat);
+                    prims.push(prim);
+                }
+            }
+            _ => {
+                let mut centro = [0.0f32; 3];
+                for v in &forma.shape_vertices {
+                    for (c, vk) in centro.iter_mut().zip(v.iter()) {
+                        *c += vk;
+                    }
+                }
+                let n_verts = forma.shape_vertices.len().max(1) as f32;
+                for c in &mut centro {
+                    *c /= n_verts;
+                }
+                for (i, face) in forma.shape_faces.iter().enumerate() {
+                    let positions: Vec<[f32; 3]> =
+                        face.iter().map(|&ix| forma.shape_vertices[ix]).collect();
+                    let mut normal = normal_de_cara(&positions);
+                    let mut fc = [0.0f32; 3];
+                    for p in &positions {
+                        for (fc_k, p_k) in fc.iter_mut().zip(p.iter()) {
+                            *fc_k += p_k;
+                        }
+                    }
+                    let n_fc = positions.len().max(1) as f32;
+                    for fc_k in &mut fc {
+                        *fc_k /= n_fc;
+                    }
+                    if (fc[0] - centro[0]) * normal[0]
+                        + (fc[1] - centro[1]) * normal[1]
+                        + (fc[2] - centro[2]) * normal[2]
+                        < 0.0
+                    {
+                        for n in &mut normal {
+                            *n = -*n;
+                        }
+                    }
+                    let uvs = match face.len() {
+                        3 => vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                        _ => vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    };
+                    let normals = vec![normal; positions.len()];
+                    let indices: Vec<u32> = match face.len() {
+                        3 => vec![0, 1, 2],
+                        4 => vec![0, 1, 2, 0, 2, 3],
+                        _ => return Err("cara con más de 4 vértices".into()),
+                    };
+                    let nombre_mtl = format!("{}_face_{}", base, i);
+                    let mat = add_material_gltf(
+                        &mut buffer,
+                        &mut views,
+                        &mut images,
+                        &mut textures,
+                        &mut materials,
+                        &forma.pixeles[i],
+                        tex_size,
+                        &nombre_mtl,
+                        forma.material,
+                        forma.transparencia,
+                    )?;
+                    let mut prim = add_primitive_gltf(
+                        &mut buffer,
+                        &mut views,
+                        &mut accessors,
+                        &positions,
+                        &uvs,
+                        &normals,
+                        &indices,
+                    )?;
+                    prim["material"] = serde_json::json!(mat);
+                    prims.push(prim);
+                }
+            }
+        }
+        let mesh_idx = meshes.len();
+        meshes.push(serde_json::json!({
+            "name": forma.nombre,
+            "primitives": prims,
+        }));
+        let q = euler_a_quaternion(forma.rotacion[0], forma.rotacion[1], forma.rotacion[2]);
+        let node_idx = nodes.len() as u32;
+        nodes.push(serde_json::json!({
+            "name": forma.nombre,
+            "translation": [forma.posicion[0], forma.posicion[1], forma.posicion[2]],
+            "rotation": q,
+            "mesh": mesh_idx,
+        }));
+        nodos_de_forma.push(node_idx);
+    }
+
+    // Jerarquía de grupos: en el visor, una forma dentro de un grupo cuelga de
+    // un nodo "grupo" (raíz → grupo → forma). En el GLB hacemos lo mismo para
+    // que al abrirlo en Blender/Unity quede en el mismo sitio que se ve.
+    let mut hijos_de_grupo: Vec<Vec<u32>> = vec![Vec::new(); proyecto.grupos.len()];
+    for (i, forma) in proyecto.formas.iter().enumerate() {
+        match forma.grupo {
+            Some(g) if g < proyecto.grupos.len() => hijos_de_grupo[g].push(nodos_de_forma[i]),
+            // Forma suelta (sin grupo): cuelga directamente de la raíz.
+            _ => scene_nodes.push(nodos_de_forma[i]),
+        }
+    }
+    for (gi, grupo) in proyecto.grupos.iter().enumerate() {
+        let q = euler_a_quaternion(grupo.rotacion[0], grupo.rotacion[1], grupo.rotacion[2]);
+        let node_idx = nodes.len() as u32;
+        nodes.push(serde_json::json!({
+            "name": grupo.nombre,
+            "translation": [grupo.posicion[0], grupo.posicion[1], grupo.posicion[2]],
+            "rotation": q,
+            "scale": [grupo.escala[0], grupo.escala[1], grupo.escala[2]],
+            "children": hijos_de_grupo[gi].clone(),
+        }));
+        scene_nodes.push(node_idx);
+    }
+
+    let root = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "Simplified 3D 0.2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": scene_nodes }],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "textures": textures,
+        "samplers": [{
+            "magFilter": 9728,
+            "minFilter": 9728,
+            "wrapS": 33071,
+            "wrapT": 33071,
+        }],
+        "images": images,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{ "byteLength": buffer.len() }],
+        "extras": proyecto,
+    });
+
+    let json_str = serde_json::to_string(&root).map_err(|e| e.to_string())?;
+    let json_len = align4(json_str.len());
+    let bin_len = align4(buffer.len());
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&((12 + 8 + json_len + 8 + bin_len) as u32).to_le_bytes());
+    out.extend_from_slice(&(json_len as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(json_str.as_bytes());
+    out.extend(std::iter::repeat_n(b' ', json_len - json_str.len()));
+    out.extend_from_slice(&(bin_len as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&buffer);
+    out.extend(std::iter::repeat_n(0u8, bin_len - buffer.len()));
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, &out).map_err(|e| e.to_string())?;
+    Ok(format!("Guardado en: {}", path.display()))
+}
+
+pub fn importar_glb(path: &Path) -> Result<ProjectData, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 12 || &bytes[0..4] != b"glTF" {
+        return Err("El archivo no es un .glb".into());
+    }
+    let mut offset = 12usize;
+    let mut json_str = String::new();
+    while offset + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let ctype = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        offset += 8;
+        if offset + len > bytes.len() {
+            return Err("GLB corrupto".into());
+        }
+        if ctype == 0x4E4F534A {
+            json_str = String::from_utf8_lossy(&bytes[offset..offset + len])
+                .trim()
+                .to_string();
+        }
+        offset += len;
+    }
+    let root: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+    let extras = root
+        .get("extras")
+        .ok_or_else(|| "No es un proyecto de Simplified 3D (falta extras)".to_string())?;
+    serde_json::from_value(extras.clone()).map_err(|e| format!("Error al leer el proyecto: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simplified_core::FormaData;
+
+    fn proyecto_de_prueba() -> ProjectData {
+        ProjectData {
+            formas: vec![FormaData::new(FormaTipo::Cubo, 8, "Cubo".into())],
+            forma_activa: 0,
+            tex_size: 8,
+            paleta: [[0, 0, 0, 255]; 8],
+            fill_color: [128, 128, 128, 255],
+            grupos: Vec::new(),
+        }
+    }
+
+    /// Devuelve el JSON del GLB (el primer chunk del archivo).
+    fn json_de_glb(path: &Path) -> serde_json::Value {
+        let bytes = std::fs::read(path).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+    }
+
+    fn ruta(nombre: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("simplified3d_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(nombre)
+    }
+
+    #[test]
+    fn roundtrip_glb() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.formas[0].nombre = "Cubo pintado".into();
+        proyecto.formas[0].posicion = [0.5, -1.0, 2.0];
+        proyecto.formas[0].rotacion = [0.2, 0.5, -0.3];
+        proyecto
+            .formas
+            .push(FormaData::new(FormaTipo::Esfera, 8, "Mi esfera".into()));
+        proyecto.formas[1].esfera_radio = 1.5;
+        proyecto.formas[1].segmentos = 12;
+        proyecto.formas[1].posicion = [1.0, 2.0, 3.0];
+        proyecto.formas[1].pixeles[0][0..4].copy_from_slice(&[255, 0, 0, 255]);
+        for (tipo, nombre) in [
+            (FormaTipo::Cilindro, "Cilindro"),
+            (FormaTipo::Cono, "Cono"),
+            (FormaTipo::Capsula, "Cápsula"),
+            (FormaTipo::Plano, "Plano"),
+        ] {
+            proyecto.formas.push(FormaData::new(tipo, 8, nombre.into()));
+        }
+        proyecto.formas[2].cilindro_radio = 0.7;
+        proyecto.formas[2].cilindro_alto = 2.0;
+        proyecto.formas[3].cono_radio = 0.9;
+        proyecto.formas[3].cono_alto = 1.5;
+        proyecto.formas[4].capsula_ancho = 1.2;
+        proyecto.formas[4].capsula_alto = 2.4;
+        proyecto.formas[5].plano_ancho = 3.0;
+        proyecto.formas[5].plano_alto = 1.5;
+
+        let path = ruta("test.glb");
+        exportar_glb(&proyecto, &path).expect("exportar_glb");
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"glTF");
+        let data = importar_glb(&path).expect("importar_glb");
+
+        assert_eq!(data.formas.len(), 6);
+        assert_eq!(data.formas[0].nombre, "Cubo pintado");
+        assert_eq!(data.formas[0].posicion, [0.5, -1.0, 2.0]);
+        assert_eq!(data.formas[0].rotacion, [0.2, 0.5, -0.3]);
+        assert_eq!(data.formas[1].nombre, "Mi esfera");
+        assert_eq!(data.formas[1].esfera_radio, 1.5);
+        assert_eq!(data.formas[1].pixeles[0], proyecto.formas[1].pixeles[0]);
+        assert_eq!(data.formas[2].cilindro_radio, 0.7);
+        assert_eq!(data.formas[2].cilindro_alto, 2.0);
+        assert_eq!(data.formas[3].cono_radio, 0.9);
+        assert_eq!(data.formas[3].cono_alto, 1.5);
+        assert_eq!(data.formas[4].capsula_ancho, 1.2);
+        assert_eq!(data.formas[4].capsula_alto, 2.4);
+        assert_eq!(data.formas[5].plano_ancho, 3.0);
+        assert_eq!(data.formas[5].plano_alto, 1.5);
+        assert_eq!(data.tex_size, 8);
+    }
+
+    #[test]
+    fn exportar_grupos_como_jerarquia() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto
+            .formas
+            .push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
+        proyecto.grupos.push(GrupoData {
+            nombre: "G".into(),
+            posicion: [1.0, 2.0, 3.0],
+            rotacion: [0.0, 0.0, 0.0],
+            escala: [2.0, 2.0, 2.0],
+        });
+        proyecto.formas[1].grupo = Some(0);
+
+        let path = ruta("grupos.glb");
+        exportar_glb(&proyecto, &path).expect("exportar_glb");
+
+        let root = json_de_glb(&path);
+        let escena: Vec<u64> = root["scenes"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        // La forma suelta (0) y el grupo (2) cuelgan de la raíz; la forma 1
+        // ya no, porque está dentro del grupo.
+        assert_eq!(escena, vec![0, 2]);
+
+        let grupo = &root["nodes"][2];
+        assert_eq!(grupo["name"], "G");
+        assert_eq!(grupo["translation"], serde_json::json!([1.0, 2.0, 3.0]));
+        assert_eq!(grupo["scale"], serde_json::json!([2.0, 2.0, 2.0]));
+        assert_eq!(grupo["children"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn rechaza_archivos_que_no_son_proyectos() {
+        let path = ruta("basura.glb");
+        std::fs::write(&path, b"no soy un glb").unwrap();
+        assert!(importar_glb(&path).is_err());
+
+        // GLB válido pero sin extras: no es un proyecto de Simplified.
+        let path = ruta("sin_extras.glb");
+        let json = br#"{"asset":{"version":"2.0"}}"#;
+        let json_len = align4(json.len());
+        let bin_len = 0usize;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&((12 + 8 + json_len + 8 + bin_len) as u32).to_le_bytes());
+        out.extend_from_slice(&(json_len as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(json);
+        out.extend(std::iter::repeat_n(b' ', json_len - json.len()));
+        out.extend_from_slice(&(bin_len as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        std::fs::write(&path, out).unwrap();
+        assert!(importar_glb(&path).is_err());
+    }
+
+    #[test]
+    fn quaternion_es_unidad() {
+        for (r, p, y) in [(0.0, 0.0, 0.0), (1.0, 2.0, -3.0), (0.1, -0.4, 2.7)] {
+            let q = euler_a_quaternion(r, p, y);
+            let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            assert!((len - 1.0).abs() < 1e-6, "no unit: {}", len);
+        }
+    }
+
+    #[test]
+    fn sanitiza_nombres_de_archivo() {
+        assert_eq!(sanitize_filename("mi cubo/rojo"), "mi_cubo_rojo");
+        assert_eq!(sanitize_filename("forma-1_ok"), "forma-1_ok");
+    }
+}

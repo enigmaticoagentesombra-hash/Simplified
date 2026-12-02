@@ -3866,6 +3866,24 @@ name = "simplified-geometry"
 version = "0.2.0"
 
 [[package]]
+name = "simplified-io"
+version = "0.2.0"
+dependencies = [
+ "image 0.24.9",
+ "serde",
+ "serde_json",
+ "simplified-core",
+]
+
+[[package]]
+name = "simplified-materials"
+version = "0.2.0"
+dependencies = [
+ "kiss3d",
+ "simplified-core",
+]
+
+[[package]]
 name = "simplified-modeler"
 version = "0.2.0"
 dependencies = [
@@ -3877,6 +3895,8 @@ dependencies = [
  "serde_json",
  "simplified-core",
  "simplified-geometry",
+ "simplified-io",
+ "simplified-materials",
 ]
 
 [[package]]

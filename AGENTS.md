@@ -5,7 +5,7 @@ App en Rust para modelar y pintar assets 3D simples.
 ## Estructura del repositorio (workspace)
 Un solo repositorio con un **workspace de Cargo** y dos tipos de piezas:
 - **`apps/`**: programas que se ejecutan (tienen `main()`).
-- **`crates/`**: bibliotecas reutilizables (por ahora `simplified-core` y `simplified-geometry`; el resto nacerá en la fase 4).
+- **`crates/`**: bibliotecas reutilizables (`simplified-core`, `simplified-geometry`, `simplified-io`, `simplified-materials`; `simplified-animation` llegará en la fase 6).
 
 ```
 Simplified/
@@ -20,7 +20,9 @@ Simplified/
 │       └── src/main.rs
 └── crates/
     ├── simplified-core/            ← formas, grupos y materiales (datos)
-    └── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
+    ├── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
+    ├── simplified-io/              ← leer/escribir proyectos .glb
+    └── simplified-materials/       ← shader PBR del visor (kiss3d)
 ```
 
 Reglas del workspace:
@@ -111,7 +113,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - `MaterialTipo` enum: Plastico, Metal, Mate, Espejo (campo `material` en `FormaData`; por defecto `Plastico`)
 - Selector en la pestaña Forma (selectable_labels); al cambiar se setea `shape_dirty` para reconstruir (re-asigna material)
 - Reflectividad por material en el GLB: `MaterialTipo::factor_pgr() -> (metallic, roughness)`: plástico (0.0,0.7), metal (1.0,0.4), mate (0.0,1.0), espejo (1.0,0.05) → escrito en `pbrMetallicRoughness`
-- Viewport: la función `material_pbr(tipo)` crea un `Matpbr` (implementa `kiss3d::resource::Material`), una copia del render de `ObjectMaterial` pero con un fragment shader custom. Cada node recibe su material vía `node.set_material(mat.clone())` en `rebuild_shapes()`
+- Viewport: la función `material_pbr(tipo, transparencia)` está en el crate `simplified-materials`; crea un `Matpbr` (implementa `kiss3d::resource::Material`), una copia del render de `ObjectMaterial` pero con un fragment shader custom. Cada node recibe su material vía `node.set_material(mat.clone())` en `rebuild_shapes()`
 - El shader custom (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC` embebidos como string const) añade 3 uniforms: `u_spec` (cobertura especular), `u_shine` (brillo/exponente) y `u_mirror` (fuerza de un reflejo "falso de cielo" vía fresnel ~pow(1-ndv,3) muestreando un gradiente de cielo en `normal.y`). La textura se modula y se mezcla con ese cielo
 - Parámetros por material: plástico (0.35, 24, 0.08), metal (0.42, 90, 0.5), mate (0.04, 2, 0.0), espejo (0.35, 300, 0.85). Orden de reflectividad: mate < plástico < metal < espejo (espejo con el fresnel más fuerte y brillo más agudo)
 - El material custom reusa los `verify!`/`ignore!` de kiss3d (`#[macro_export]`) y los mismos atributos instanced (inst_tra/inst_color/inst_def_*) que `ObjectMaterial`; dibuja superficie y líneas (bordes de selección)
@@ -128,7 +130,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Hilo principal: eframe (UI de pintura)
 - Las texturas 3D se voltean verticalmente al subirse a GPU (`flip_vertical_in_place`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
-- Exportación GLB: cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
+- Exportación GLB: `simplified_io::exportar_glb(&ProjectData, &Path)` (antes recibía `SharedState`; la app lo empaqueta con `SharedState::a_proyecto()`). Cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
 - Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
 - Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
@@ -137,10 +139,10 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Texturas embebidas como PNG en el chunk BIN; las imágenes NO se voltean (convención glTF: v=0 arriba)
 - El estado editable completo (`ProjectData` con `formas`/pixeles) viaja en `extras` del GLB para poder reabrir y editar
 - Formato GLB v2: header 12B + chunk JSON (padding espacios) + chunk BIN (padding ceros); índices u32, componentes f32; el length total del header debe ser `as u32`
-- Test `roundtrip_glb` verifica exportar→importar y validez del header; `mallas_validas` verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` que 8↔16↔32 escala la textura sin deformarla
+- Test `roundtrip_glb` (en `simplified-io`) verifica exportar→importar y validez del header; `mallas_validas` (en `simplified-core`) verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` (en `simplified-io`) comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` (en la app) que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` (en `simplified-core`) que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
-kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; `simplified-core` (path, datos + serde), `simplified-geometry` (path, sin dependencias externas)
+kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (kiss3d)
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
@@ -174,17 +176,26 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Nuevo crate `crates/simplified-geometry` (lib, **cero dependencias**: ni egui, ni kiss3d, ni nalgebra, ni serde).
 - Movidos tal cual desde `main.rs`: `MallaDatos` (campos `pub`), `push_cuad` (privado), `malla_esfera`, `mallas_cilindro`, `mallas_cono`, `malla_capsula`, `malla_plano`.
 - La app los importa con `use simplified_geometry::{...}` y añade la dependencia por ruta en `apps/simplified-modeler/Cargo.toml`.
-- Se quedan en la app (dependen de tipos del proyecto): `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma`, `mallas_forma`. Irán a `simplified-core` en la fase 3.
+- Se quedan en la app (dependen de tipos del proyecto): `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma`, `mallas_forma`. Pasaron a `simplified-core` en la fase 3.
+- Tests nuevos del crate (4): `todas_las_mallas_son_validas` (índices en rango, normales unitarias, UVs en [0,1], sin triángulos degenerados, para seg = 3/4/8/24/64), `numero_de_caras_por_tipo` (6 cilindro / 5 cono), `la_esfera_respeta_el_radio`, `el_plano_va_de_menos_a_mas`.
+- `main.rs` bajó de 3.767 a ~3.490 líneas; la geometría quedó en 392 líneas con documentación y tests propios.
 
 ## Fase 3 completada: simplified-core
 - Nuevo crate `crates/simplified-core` (lib) con el **modelo de datos** y las operaciones puras. Depende de `simplified-geometry` y de `serde` (derive); no depende de egui, eframe ni kiss3d.
 - Movidos tal cual desde `main.rs` (comprobado que los cuerpos son idénticos, ignorando `pub` y formato): `FormaTipo`, `GrupoData`, `MaterialTipo` (+ `factor_pgr`), `FormaData` (+ `new`/`actualizar_vertices`), `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma`, `mallas_forma`, `redimensionar_pixeles`.
 - Todos los campos de `FormaData`/`GrupoData` y las funciones son `pub`; `GrupoData` implementa `Default` y `new()` delega en él (sugerencia de clippy).
-- La app importa con `use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma, redimensionar_pixeles}`; de geometría solo necesita `MallaDatos` y `malla_esfera` (sky dome).
+- La app importa con `use simplified_core::{...}`; de geometría solo necesita `MallaDatos` y `malla_esfera` (sky dome).
 - `SharedState` se queda en la app: es estado de la interfaz (dirty, mensaje, paleta, proyecto abierto), no modelo de datos.
 - Tests movidos al crate: `redimensionar_escala_proporcional` y `mallas_validas`; nuevos: `crear_pixeles_rellena_todo`, `el_cubo_tiene_seis_caras_y_ocho_vertices`, `cambiar_la_escala_regenera_el_cubo`.
-- Verificación desde la raíz: build OK, clippy --workspace 0 avisos, 13 tests en verde (5 core + 4 geometry + 4 app).
-- `main.rs` baja de ~3.487 a ~3.090 líneas; `simplified-core` son 455 líneas documentadas y probadas.
-- Tests nuevos del crate (4): `todas_las_mallas_son_validas` (índices en rango, normales unitarias, UVs en [0,1], sin triángulos degenerados, para seg = 3/4/8/24/64), `numero_de_caras_por_tipo` (6 cilindro / 5 cono), `la_esfera_respeta_el_radio`, `el_plano_va_de_menos_a_mas`.
-- Verificación desde la raíz: `cargo build`, `cargo clippy --workspace --all-targets` (0 avisos) y `cargo test --workspace` (10 tests: 4 del crate + 6 de la app).
-- `main.rs` baja de 3.767 a ~3.490 líneas; la geometría reutilizable ya vive en 392 líneas con documentación y tests propios (`cargo test -p simplified-geometry`).
+- `main.rs` bajó de ~3.487 a ~3.090 líneas; `simplified-core` son 455 líneas documentadas y probadas.
+
+## Fase 4 completada: simplified-io y simplified-materials
+- **`crates/simplified-io`**: todo el formato `.glb`. Contiene `ProjectData` (con campos `pub`), `sanitize_filename`, `exportar_glb`, `importar_glb` y los ayudantes privados (`align4`, `push_buffer_view`, `push_accessor`, `add_png_image`, `add_material_gltf`, `normal_de_cara`, `euler_a_quaternion`, `add_primitive_gltf`). Depende de `simplified-core`, `image` y `serde_json`; no conoce la interfaz.
+- **Cambio de firma**: `exportar_glb(&ProjectData, &Path)` ya no recibe `SharedState` (el crate no debe conocer el estado de la app). La app lo empaqueta con `SharedState::a_proyecto()`, que clona formas, grupos, paleta, `fill_color`, `forma_activa` y `tex_size`.
+- **`crates/simplified-materials`**: el shader PBR (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC`), `Matpbr` (implementa `kiss3d::resource::Material`) y `material_pbr`. Depende de `kiss3d` y `simplified-core`; no conoce la interfaz ni el `.glb`.
+- Se quedan en la app: `SharedState`, `proyectos_dir`, `listar_proyectos` (saben qué carpeta usa el modelador), `hacer_visible_todo` y `aplicar_proyecto` (reglas de la interfaz al abrir un proyecto).
+- Tests: `roundtrip_glb`, `exportar_grupos_como_jerarquia` y `quaternion_es_unidad` se mudaron a `simplified-io` (adaptados a `ProjectData`); nuevos `rechaza_archivos_que_no_son_proyectos` y `sanitiza_nombres_de_archivo`. La app conserva `proyecto_se_abre_todo_visible`.
+- Verificación desde la raíz: build OK, clippy --workspace 0 avisos, **15 tests** en verde (5 core + 4 geometry + 5 io + 1 app). `simplified-materials` no tiene tests propios porque necesita contexto OpenGL (se prueba abriendo la app).
+- `main.rs` baja de ~3.090 a **~2.175 líneas**. Código de bibliotecas: core 455, geometry 392, io 648, materials 335.
+- Mapa de dependencias final de esta fase:
+  `app → core → geometry`; `app → io → core`; `app → materials → core`; la app también usa `geometry` (`MallaDatos`, `malla_esfera`).
