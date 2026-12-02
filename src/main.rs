@@ -59,6 +59,7 @@ impl MaterialTipo {
 // fragment shader que añade especular + brillo + un reflejo
 // "falso" de cielo (fresnel) para metal/molde azul/mirror.
 // ============================================================
+use ka::{Isometry3, Matrix3, Matrix4, Point2, Point3, Vector3};
 use kiss3d::camera::Camera;
 use kiss3d::context::Context;
 use kiss3d::light::Light;
@@ -66,7 +67,6 @@ use kiss3d::nalgebra as ka;
 use kiss3d::resource::vertex_index::VERTEX_INDEX_TYPE;
 use kiss3d::resource::{Effect, Material, Mesh, ShaderAttribute, ShaderUniform};
 use kiss3d::scene::{InstancesBuffer, ObjectData};
-use ka::{Isometry3, Matrix3, Matrix4, Point2, Point3, Vector3};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -257,11 +257,14 @@ impl Material for Matpbr {
             kiss3d::verify!(context.vertex_attrib_divisor(self.inst_tra.id(), 1));
             self.inst_color.bind(&mut instances.colors);
             kiss3d::verify!(context.vertex_attrib_divisor(self.inst_color.id(), 1));
-            self.inst_def0.bind_sub_buffer(&mut instances.deformations, 2, 0);
+            self.inst_def0
+                .bind_sub_buffer(&mut instances.deformations, 2, 0);
             kiss3d::verify!(context.vertex_attrib_divisor(self.inst_def0.id(), 1));
-            self.inst_def1.bind_sub_buffer(&mut instances.deformations, 2, 1);
+            self.inst_def1
+                .bind_sub_buffer(&mut instances.deformations, 2, 1);
             kiss3d::verify!(context.vertex_attrib_divisor(self.inst_def1.id(), 1));
-            self.inst_def2.bind_sub_buffer(&mut instances.deformations, 2, 2);
+            self.inst_def2
+                .bind_sub_buffer(&mut instances.deformations, 2, 2);
             kiss3d::verify!(context.vertex_attrib_divisor(self.inst_def2.id(), 1));
 
             self.u_spec.upload(&self.spec);
@@ -289,9 +292,14 @@ impl Material for Matpbr {
                 } else {
                     kiss3d::verify!(context.disable(Context::CULL_FACE));
                 }
-                let _ = kiss3d::verify!(context.polygon_mode(Context::FRONT_AND_BACK, Context::FILL));
+                let _ =
+                    kiss3d::verify!(context.polygon_mode(Context::FRONT_AND_BACK, Context::FILL));
                 kiss3d::verify!(context.draw_elements_instanced(
-                    Context::TRIANGLES, mesh.num_pts() as i32, VERTEX_INDEX_TYPE, 0, instance_count
+                    Context::TRIANGLES,
+                    mesh.num_pts() as i32,
+                    VERTEX_INDEX_TYPE,
+                    0,
+                    instance_count
                 ));
             }
             if transparente {
@@ -300,17 +308,26 @@ impl Material for Matpbr {
             }
 
             if data.lines_width() != 0.0 {
-                self.color.upload(data.lines_color().unwrap_or(data.color()));
+                self.color
+                    .upload(data.lines_color().unwrap_or(data.color()));
                 kiss3d::verify!(context.disable(Context::CULL_FACE));
                 kiss3d::ignore!(context.line_width(data.lines_width()));
                 if kiss3d::verify!(context.polygon_mode(Context::FRONT_AND_BACK, Context::LINE)) {
                     kiss3d::verify!(context.draw_elements_instanced(
-                        Context::TRIANGLES, mesh.num_pts() as i32, VERTEX_INDEX_TYPE, 0, instance_count
+                        Context::TRIANGLES,
+                        mesh.num_pts() as i32,
+                        VERTEX_INDEX_TYPE,
+                        0,
+                        instance_count
                     ));
                 } else {
                     mesh.bind_edges();
                     kiss3d::verify!(context.draw_elements_instanced(
-                        Context::LINES, mesh.num_pts() as i32 * 2, VERTEX_INDEX_TYPE, 0, instance_count
+                        Context::LINES,
+                        mesh.num_pts() as i32 * 2,
+                        VERTEX_INDEX_TYPE,
+                        0,
+                        instance_count
                     ));
                 }
                 context.line_width(1.0);
@@ -322,11 +339,19 @@ impl Material for Matpbr {
                 context.point_size(data.points_size());
                 if kiss3d::verify!(context.polygon_mode(Context::FRONT_AND_BACK, Context::POINT)) {
                     kiss3d::verify!(context.draw_elements_instanced(
-                        Context::TRIANGLES, mesh.num_pts() as i32, VERTEX_INDEX_TYPE, 0, instance_count
+                        Context::TRIANGLES,
+                        mesh.num_pts() as i32,
+                        VERTEX_INDEX_TYPE,
+                        0,
+                        instance_count
                     ));
                 } else {
                     kiss3d::verify!(context.draw_elements_instanced(
-                        Context::POINTS, mesh.num_pts() as i32, VERTEX_INDEX_TYPE, 0, instance_count
+                        Context::POINTS,
+                        mesh.num_pts() as i32,
+                        VERTEX_INDEX_TYPE,
+                        0,
+                        instance_count
                     ));
                 }
                 context.point_size(1.0);
@@ -342,7 +367,10 @@ impl Material for Matpbr {
     }
 }
 
-fn material_pbr(tipo: MaterialTipo, transparencia: f32) -> Option<Rc<RefCell<Box<dyn Material + 'static>>>> {
+fn material_pbr(
+    tipo: MaterialTipo,
+    transparencia: f32,
+) -> Option<Rc<RefCell<Box<dyn Material + 'static>>>> {
     let (spec, shine, mirror) = match tipo {
         MaterialTipo::Plastico => (0.35, 24.0, 0.08),
         MaterialTipo::Metal => (0.42, 90.0, 0.5),
@@ -350,7 +378,9 @@ fn material_pbr(tipo: MaterialTipo, transparencia: f32) -> Option<Rc<RefCell<Box
         MaterialTipo::Espejo => (0.35, 300.0, 0.85),
     };
     let alpha = (1.0 - transparencia).clamp(0.15, 1.0);
-    Some(Rc::new(RefCell::new(Box::new(Matpbr::new(spec, shine, mirror, alpha)?))))
+    Some(Rc::new(RefCell::new(Box::new(Matpbr::new(
+        spec, shine, mirror, alpha,
+    )?))))
 }
 
 fn default_shape_data(tipo: FormaTipo) -> (Vec<[f32; 3]>, Vec<Vec<usize>>) {
@@ -448,13 +478,7 @@ struct MallaDatos {
     indices: Vec<u32>,
 }
 
-fn push_cuad(
-    indices: &mut Vec<u32>,
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-) {
+fn push_cuad(indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32) {
     indices.extend_from_slice(&[a, c, b, c, d, b]);
 }
 
@@ -479,7 +503,8 @@ fn malla_esfera(radio: f32, seg: usize) -> MallaDatos {
             let (sin_p, cos_p) = phi.sin_cos();
             let p = [cos_p * sin_t * radio, cos_t * radio, sin_p * sin_t * radio];
             m.pos.push(p);
-            m.uvs.push([lon as f32 / seg as f32, 1.0 - lat as f32 / seg as f32]);
+            m.uvs
+                .push([lon as f32 / seg as f32, 1.0 - lat as f32 / seg as f32]);
             let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
             m.normals.push([p[0] / l, p[1] / l, p[2] / l]);
         }
@@ -504,7 +529,8 @@ fn malla_esfera(radio: f32, seg: usize) -> MallaDatos {
     let last = *ring_start.last().unwrap();
     for lon in 0..seg {
         let l = lon as u32;
-        m.indices.extend_from_slice(&[south, last + l, last + l + 1]);
+        m.indices
+            .extend_from_slice(&[south, last + l, last + l + 1]);
     }
     m
 }
@@ -652,7 +678,11 @@ fn malla_capsula(ancho: f32, alto: f32, seg: usize) -> MallaDatos {
     rings.push((y_mid_top + radio, 0.0, 1.0));
     for j in 1..dome_seg {
         let t = j as f32 / dome_seg as f32 * std::f32::consts::FRAC_PI_2;
-        rings.push((y_mid_top + radio * t.cos(), radio * t.sin(), 1.0 - 0.5 * j as f32 / dome_seg as f32));
+        rings.push((
+            y_mid_top + radio * t.cos(),
+            radio * t.sin(),
+            1.0 - 0.5 * j as f32 / dome_seg as f32,
+        ));
     }
     rings.push((y_mid_top, radio, 0.5));
     if mid > 0.0 {
@@ -660,7 +690,11 @@ fn malla_capsula(ancho: f32, alto: f32, seg: usize) -> MallaDatos {
     }
     for j in 1..dome_seg {
         let t = (dome_seg - j) as f32 / dome_seg as f32 * std::f32::consts::FRAC_PI_2;
-        rings.push((y_mid_bot - radio * t.cos(), radio * t.sin(), 0.5 - 0.5 * j as f32 / dome_seg as f32));
+        rings.push((
+            y_mid_bot - radio * t.cos(),
+            radio * t.sin(),
+            0.5 - 0.5 * j as f32 / dome_seg as f32,
+        ));
     }
     rings.push((y_mid_bot - radio, 0.0, 0.0));
     let mut ring_start = Vec::new();
@@ -669,9 +703,15 @@ fn malla_capsula(ancho: f32, alto: f32, seg: usize) -> MallaDatos {
         let (n_r, n_y) = if r <= 1e-6 {
             if y > 0.0 { (0.0, 1.0) } else { (0.0, -1.0) }
         } else if y >= y_mid_top - 1e-6 {
-            ((r / radio).min(1.0), ((y - y_mid_top) / radio).clamp(-1.0, 1.0))
+            (
+                (r / radio).min(1.0),
+                ((y - y_mid_top) / radio).clamp(-1.0, 1.0),
+            )
         } else if y <= y_mid_bot + 1e-6 {
-            ((r / radio).min(1.0), ((y - y_mid_bot) / radio).clamp(-1.0, 1.0))
+            (
+                (r / radio).min(1.0),
+                ((y - y_mid_bot) / radio).clamp(-1.0, 1.0),
+            )
         } else {
             (1.0, 0.0)
         };
@@ -712,12 +752,7 @@ fn malla_plano(ancho: f32, alto: f32) -> MallaDatos {
     let w = ancho / 2.0;
     let h = alto / 2.0;
     MallaDatos {
-        pos: vec![
-            [-w, -h, 0.0],
-            [w, -h, 0.0],
-            [w, h, 0.0],
-            [-w, h, 0.0],
-        ],
+        pos: vec![[-w, -h, 0.0], [w, -h, 0.0], [w, h, 0.0], [-w, h, 0.0]],
         uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         normals: vec![[0.0, 0.0, 1.0]; 4],
         indices: vec![0, 1, 2, 0, 2, 3],
@@ -727,9 +762,11 @@ fn malla_plano(ancho: f32, alto: f32) -> MallaDatos {
 fn malla_forma(forma: &FormaData) -> Option<MallaDatos> {
     match forma.tipo {
         FormaTipo::Esfera => Some(malla_esfera(forma.esfera_radio, forma.segmentos)),
-        FormaTipo::Capsula => {
-            Some(malla_capsula(forma.capsula_ancho, forma.capsula_alto, forma.segmentos))
-        }
+        FormaTipo::Capsula => Some(malla_capsula(
+            forma.capsula_ancho,
+            forma.capsula_alto,
+            forma.segmentos,
+        )),
         FormaTipo::Plano => Some(malla_plano(forma.plano_ancho, forma.plano_alto)),
         _ => None,
     }
@@ -737,10 +774,16 @@ fn malla_forma(forma: &FormaData) -> Option<MallaDatos> {
 
 fn mallas_forma(forma: &FormaData) -> Option<Vec<MallaDatos>> {
     match forma.tipo {
-        FormaTipo::Cilindro => {
-            Some(mallas_cilindro(forma.cilindro_radio, forma.cilindro_alto, forma.segmentos))
-        }
-        FormaTipo::Cono => Some(mallas_cono(forma.cono_radio, forma.cono_alto, forma.segmentos)),
+        FormaTipo::Cilindro => Some(mallas_cilindro(
+            forma.cilindro_radio,
+            forma.cilindro_alto,
+            forma.segmentos,
+        )),
+        FormaTipo::Cono => Some(mallas_cono(
+            forma.cono_radio,
+            forma.cono_alto,
+            forma.segmentos,
+        )),
         _ => malla_forma(forma).map(|m| vec![m]),
     }
 }
@@ -773,8 +816,8 @@ struct FormaData {
     material: MaterialTipo,
     #[serde(default)]
     grupo: Option<usize>,
-#[serde(default)]
-transparencia: f32,
+    #[serde(default)]
+    transparencia: f32,
     #[serde(default)]
     bloqueada: bool,
     #[serde(default)]
@@ -977,7 +1020,15 @@ fn proyectos_dir() -> PathBuf {
 }
 
 fn sanitize_filename(s: &str) -> String {
-    s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn align4(n: usize) -> usize {
@@ -1159,11 +1210,26 @@ fn add_primitive_gltf(
             max[k] = max[k].max(p[k]);
         }
     }
-    let a_pos =
-        push_accessor(accessors, view_pos, 5126, positions.len(), "VEC3", Some(min), Some(max));
+    let a_pos = push_accessor(
+        accessors,
+        view_pos,
+        5126,
+        positions.len(),
+        "VEC3",
+        Some(min),
+        Some(max),
+    );
     let a_uv = push_accessor(accessors, view_uv, 5126, uvs.len(), "VEC2", None, None);
     let a_nor = push_accessor(accessors, view_nor, 5126, normals.len(), "VEC3", None, None);
-    let a_idx = push_accessor(accessors, view_idx, 5125, indices.len(), "SCALAR", None, None);
+    let a_idx = push_accessor(
+        accessors,
+        view_idx,
+        5125,
+        indices.len(),
+        "SCALAR",
+        None,
+        None,
+    );
     Ok(serde_json::json!({
         "attributes": {
             "POSITION": a_pos,
@@ -1206,16 +1272,28 @@ fn exportar_glb(state: &SharedState, path: &Path) -> Result<String, String> {
                         base.clone()
                     };
                     let mat = add_material_gltf(
-                        &mut buffer, &mut views, &mut images, &mut textures, &mut materials,
-                        &forma.pixeles[i.min(forma.pixeles.len() - 1)], tex_size, &nombre_mtl,
-                        forma.material, forma.transparencia,
+                        &mut buffer,
+                        &mut views,
+                        &mut images,
+                        &mut textures,
+                        &mut materials,
+                        &forma.pixeles[i.min(forma.pixeles.len() - 1)],
+                        tex_size,
+                        &nombre_mtl,
+                        forma.material,
+                        forma.transparencia,
                     )?;
                     if forma.tipo == FormaTipo::Plano {
                         materials[mat]["doubleSided"] = serde_json::json!(true);
                     }
                     let mut prim = add_primitive_gltf(
-                        &mut buffer, &mut views, &mut accessors,
-                        &malla.pos, &malla.uvs, &malla.normals, &malla.indices,
+                        &mut buffer,
+                        &mut views,
+                        &mut accessors,
+                        &malla.pos,
+                        &malla.uvs,
+                        &malla.normals,
+                        &malla.indices,
                     )?;
                     prim["material"] = serde_json::json!(mat);
                     prims.push(prim);
@@ -1267,13 +1345,25 @@ fn exportar_glb(state: &SharedState, path: &Path) -> Result<String, String> {
                     };
                     let nombre_mtl = format!("{}_face_{}", base, i);
                     let mat = add_material_gltf(
-                        &mut buffer, &mut views, &mut images, &mut textures, &mut materials,
-                        &forma.pixeles[i], tex_size, &nombre_mtl, forma.material,
+                        &mut buffer,
+                        &mut views,
+                        &mut images,
+                        &mut textures,
+                        &mut materials,
+                        &forma.pixeles[i],
+                        tex_size,
+                        &nombre_mtl,
+                        forma.material,
                         forma.transparencia,
                     )?;
                     let mut prim = add_primitive_gltf(
-                        &mut buffer, &mut views, &mut accessors,
-                        &positions, &uvs, &normals, &indices,
+                        &mut buffer,
+                        &mut views,
+                        &mut accessors,
+                        &positions,
+                        &uvs,
+                        &normals,
+                        &indices,
                     )?;
                     prim["material"] = serde_json::json!(mat);
                     prims.push(prim);
@@ -1409,8 +1499,7 @@ fn importar_glb(path: &Path) -> Result<ProjectData, String> {
     let extras = root
         .get("extras")
         .ok_or_else(|| "No es un proyecto de Simplified 3D (falta extras)".to_string())?;
-    serde_json::from_value(extras.clone())
-        .map_err(|e| format!("Error al leer el proyecto: {}", e))
+    serde_json::from_value(extras.clone()).map_err(|e| format!("Error al leer el proyecto: {}", e))
 }
 
 /// "Ocultar" es solo una ayuda temporal mientras se edita: nunca se guarda.
@@ -1510,7 +1599,11 @@ fn main() {
 // UI (egui)
 // ============================================================
 #[derive(Clone, Copy, PartialEq)]
-enum Lang { Es, En, Fr }
+enum Lang {
+    Es,
+    En,
+    Fr,
+}
 
 struct Texts {
     lienzo: &'static str,
@@ -1581,88 +1674,202 @@ struct Texts {
 
 const TEXTS: [Texts; 3] = [
     Texts {
-        lienzo: "Lienzo", forma: "Forma", avanzado: "Avanzado", proyecto: "Proyecto",
-        pintando: "Pintando:", cara: "Cara", pixel: "Pixel:",
-        color: "Color:", selector_color: "Selector de color",
+        lienzo: "Lienzo",
+        forma: "Forma",
+        avanzado: "Avanzado",
+        proyecto: "Proyecto",
+        pintando: "Pintando:",
+        cara: "Cara",
+        pixel: "Pixel:",
+        color: "Color:",
+        selector_color: "Selector de color",
         colores_guardados: "Colores guardados (clic para usar, clic derecho para quitar):",
-        pincel: "Pincel", limpiar_cara: "Limpiar cara", llenar_todo: "Llenar todo",
-        bloquear: "Bloquear", desbloquear: "Desbloquear", ocultar: "Ocultar", mostrar: "Mostrar",
+        pincel: "Pincel",
+        limpiar_cara: "Limpiar cara",
+        llenar_todo: "Llenar todo",
+        bloquear: "Bloquear",
+        desbloquear: "Desbloquear",
+        ocultar: "Ocultar",
+        mostrar: "Mostrar",
         bloqueada: "Forma bloqueada (desbloquéala para editarla)",
-        formas: "Formas", cubo: "Cubo", cuboide: "Cuboide", piramide: "Pirámide",
-        esfera: "Esfera", cilindro: "Cilindro", cono: "Cono", capsula: "Cápsula",
-        plano: "Plano", agregar: "Agregar", forma_activa: "Forma activa",
-        nombre: "Nombre:", posicion: "Posición:", rotacion: "Rotación (grados):",
-        x: "X:", y: "Y:", z: "Z:", escala: "Escala:", ancho: "Ancho (X):",
-        alto: "Alto (Y):", profundo: "Profundo (Z):", radio: "Radio:",
-        radio_base: "Radio base:", segmentos: "Segmentos:", tam_lienzo: "Tamaño del lienzo:",
-        material: "Material:", mat_plastico: "Plástico", mat_metal: "Metal",
-        mat_mate: "Mate", mat_espejo: "Espejo",
+        formas: "Formas",
+        cubo: "Cubo",
+        cuboide: "Cuboide",
+        piramide: "Pirámide",
+        esfera: "Esfera",
+        cilindro: "Cilindro",
+        cono: "Cono",
+        capsula: "Cápsula",
+        plano: "Plano",
+        agregar: "Agregar",
+        forma_activa: "Forma activa",
+        nombre: "Nombre:",
+        posicion: "Posición:",
+        rotacion: "Rotación (grados):",
+        x: "X:",
+        y: "Y:",
+        z: "Z:",
+        escala: "Escala:",
+        ancho: "Ancho (X):",
+        alto: "Alto (Y):",
+        profundo: "Profundo (Z):",
+        radio: "Radio:",
+        radio_base: "Radio base:",
+        segmentos: "Segmentos:",
+        tam_lienzo: "Tamaño del lienzo:",
+        material: "Material:",
+        mat_plastico: "Plástico",
+        mat_metal: "Metal",
+        mat_mate: "Mate",
+        mat_espejo: "Espejo",
         transparencia: "Transparencia:",
-        basico: "Básico", agrupaciones: "Agrupaciones",
+        basico: "Básico",
+        agrupaciones: "Agrupaciones",
         nuevo_grupo: "Nuevo grupo",
-        anadir_a_grupo: "Agregar forma al grupo", quitar_del_grupo: "Quitar", miembros: "Miembros:",
+        anadir_a_grupo: "Agregar forma al grupo",
+        quitar_del_grupo: "Quitar",
+        miembros: "Miembros:",
         bloquear_direccion: "El grupo mueve todas sus formas juntas",
         colores_paleta: "Colores por defecto (clic para editar):",
         color_relleno: "Color de relleno (Limpiar cara):",
-        guardar: "Guardar proyecto", guardar_cambios: "Guardar cambios",
-        cargar: "Cargar proyecto", proyectos_guardados: "Proyectos guardados:",
-        ninguno: "(ninguno)", autoguardado: "Autoguardado:",
+        guardar: "Guardar proyecto",
+        guardar_cambios: "Guardar cambios",
+        cargar: "Cargar proyecto",
+        proyectos_guardados: "Proyectos guardados:",
+        ninguno: "(ninguno)",
+        autoguardado: "Autoguardado:",
     },
     Texts {
-        lienzo: "Canvas", forma: "Shape", avanzado: "Advanced", proyecto: "Project",
-        pintando: "Painting:", cara: "Face", pixel: "Pixel:",
-        color: "Color:", selector_color: "Color picker",
+        lienzo: "Canvas",
+        forma: "Shape",
+        avanzado: "Advanced",
+        proyecto: "Project",
+        pintando: "Painting:",
+        cara: "Face",
+        pixel: "Pixel:",
+        color: "Color:",
+        selector_color: "Color picker",
         colores_guardados: "Saved colors (click to use, right-click to remove):",
-        pincel: "Brush", limpiar_cara: "Clear face", llenar_todo: "Fill all",
-        bloquear: "Lock", desbloquear: "Unlock", ocultar: "Hide", mostrar: "Show",
+        pincel: "Brush",
+        limpiar_cara: "Clear face",
+        llenar_todo: "Fill all",
+        bloquear: "Lock",
+        desbloquear: "Unlock",
+        ocultar: "Hide",
+        mostrar: "Show",
         bloqueada: "Shape locked (unlock it to edit)",
-        formas: "Shapes", cubo: "Cube", cuboide: "Cuboid", piramide: "Pyramid",
-        esfera: "Sphere", cilindro: "Cylinder", cono: "Cone", capsula: "Capsule",
-        plano: "Plane", agregar: "Add", forma_activa: "Active shape",
-        nombre: "Name:", posicion: "Position:", rotacion: "Rotation (degrees):",
-        x: "X:", y: "Y:", z: "Z:", escala: "Scale:", ancho: "Width (X):",
-        alto: "Height (Y):", profundo: "Depth (Z):", radio: "Radius:",
-        radio_base: "Base radius:", segmentos: "Segments:", tam_lienzo: "Canvas size:",
-        material: "Material:", mat_plastico: "Plastic", mat_metal: "Metal",
-        mat_mate: "Matte", mat_espejo: "Mirror",
+        formas: "Shapes",
+        cubo: "Cube",
+        cuboide: "Cuboid",
+        piramide: "Pyramid",
+        esfera: "Sphere",
+        cilindro: "Cylinder",
+        cono: "Cone",
+        capsula: "Capsule",
+        plano: "Plane",
+        agregar: "Add",
+        forma_activa: "Active shape",
+        nombre: "Name:",
+        posicion: "Position:",
+        rotacion: "Rotation (degrees):",
+        x: "X:",
+        y: "Y:",
+        z: "Z:",
+        escala: "Scale:",
+        ancho: "Width (X):",
+        alto: "Height (Y):",
+        profundo: "Depth (Z):",
+        radio: "Radius:",
+        radio_base: "Base radius:",
+        segmentos: "Segments:",
+        tam_lienzo: "Canvas size:",
+        material: "Material:",
+        mat_plastico: "Plastic",
+        mat_metal: "Metal",
+        mat_mate: "Matte",
+        mat_espejo: "Mirror",
         transparencia: "Transparency:",
-        basico: "Basic", agrupaciones: "Groups",
+        basico: "Basic",
+        agrupaciones: "Groups",
         nuevo_grupo: "New group",
-        anadir_a_grupo: "Add shape to group", quitar_del_grupo: "Remove", miembros: "Members:",
+        anadir_a_grupo: "Add shape to group",
+        quitar_del_grupo: "Remove",
+        miembros: "Members:",
         bloquear_direccion: "The group moves all its shapes together",
         colores_paleta: "Default colors (click to edit):",
         color_relleno: "Fill color (Clear face):",
-        guardar: "Save project", guardar_cambios: "Save changes",
-        cargar: "Load project", proyectos_guardados: "Saved projects:",
-        ninguno: "(none)", autoguardado: "Autosave:",
+        guardar: "Save project",
+        guardar_cambios: "Save changes",
+        cargar: "Load project",
+        proyectos_guardados: "Saved projects:",
+        ninguno: "(none)",
+        autoguardado: "Autosave:",
     },
     Texts {
-        lienzo: "Toile", forma: "Forme", avanzado: "Avancé", proyecto: "Projet",
-        pintando: "Peinture:", cara: "Face", pixel: "Pixel:",
-        color: "Couleur:", selector_color: "Sélecteur de couleur",
+        lienzo: "Toile",
+        forma: "Forme",
+        avanzado: "Avancé",
+        proyecto: "Projet",
+        pintando: "Peinture:",
+        cara: "Face",
+        pixel: "Pixel:",
+        color: "Couleur:",
+        selector_color: "Sélecteur de couleur",
         colores_guardados: "Couleurs sauvegardées (clic pour utiliser, clic droit pour retirer):",
-        pincel: "Pinceau", limpiar_cara: "Effacer la face", llenar_todo: "Remplir tout",
-        bloquear: "Verrouiller", desbloquear: "Déverrouiller", ocultar: "Masquer", mostrar: "Afficher",
+        pincel: "Pinceau",
+        limpiar_cara: "Effacer la face",
+        llenar_todo: "Remplir tout",
+        bloquear: "Verrouiller",
+        desbloquear: "Déverrouiller",
+        ocultar: "Masquer",
+        mostrar: "Afficher",
         bloqueada: "Forme verrouillée (déverrouillez-la pour éditer)",
-        formas: "Formes", cubo: "Cube", cuboide: "Cuboïde", piramide: "Pyramide",
-        esfera: "Sphère", cilindro: "Cylindre", cono: "Cône", capsula: "Capsule",
-        plano: "Plan", agregar: "Ajouter", forma_activa: "Forme active",
-        nombre: "Nom:", posicion: "Position:", rotacion: "Rotation (degrés):",
-        x: "X:", y: "Y:", z: "Z:", escala: "Échelle:", ancho: "Largeur (X):",
-        alto: "Hauteur (Y):", profundo: "Profondeur (Z):", radio: "Rayon:",
-        radio_base: "Rayon de base:", segmentos: "Segments:", tam_lienzo: "Taille de la toile:",
-        material: "Matériau:", mat_plastico: "Plastique", mat_metal: "Métal",
-        mat_mate: "Mat", mat_espejo: "Miroir",
+        formas: "Formes",
+        cubo: "Cube",
+        cuboide: "Cuboïde",
+        piramide: "Pyramide",
+        esfera: "Sphère",
+        cilindro: "Cylindre",
+        cono: "Cône",
+        capsula: "Capsule",
+        plano: "Plan",
+        agregar: "Ajouter",
+        forma_activa: "Forme active",
+        nombre: "Nom:",
+        posicion: "Position:",
+        rotacion: "Rotation (degrés):",
+        x: "X:",
+        y: "Y:",
+        z: "Z:",
+        escala: "Échelle:",
+        ancho: "Largeur (X):",
+        alto: "Hauteur (Y):",
+        profundo: "Profondeur (Z):",
+        radio: "Rayon:",
+        radio_base: "Rayon de base:",
+        segmentos: "Segments:",
+        tam_lienzo: "Taille de la toile:",
+        material: "Matériau:",
+        mat_plastico: "Plastique",
+        mat_metal: "Métal",
+        mat_mate: "Mat",
+        mat_espejo: "Miroir",
         transparencia: "Transparence:",
-        basico: "Basique", agrupaciones: "Groupes",
+        basico: "Basique",
+        agrupaciones: "Groupes",
         nuevo_grupo: "Nouveau groupe",
-        anadir_a_grupo: "Ajouter la forme au groupe", quitar_del_grupo: "Retirer", miembros: "Membres:",
+        anadir_a_grupo: "Ajouter la forme au groupe",
+        quitar_del_grupo: "Retirer",
+        miembros: "Membres:",
         bloquear_direccion: "Le groupe déplace toutes ses formes ensemble",
         colores_paleta: "Couleurs par défaut (clic pour éditer):",
         color_relleno: "Couleur de remplissage (Effacer la face):",
-        guardar: "Sauvegarder le projet", guardar_cambios: "Sauvegarder les modifications",
-        cargar: "Charger le projet", proyectos_guardados: "Projets sauvegardés:",
-        ninguno: "(aucun)", autoguardado: "Autosave :",
+        guardar: "Sauvegarder le projet",
+        guardar_cambios: "Sauvegarder les modifications",
+        cargar: "Charger le projet",
+        proyectos_guardados: "Projets sauvegardés:",
+        ninguno: "(aucun)",
+        autoguardado: "Autosave :",
     },
 ];
 struct UiApp {
@@ -1719,16 +1926,28 @@ impl eframe::App for UiApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.tab == 0, self.tx().lienzo).clicked() {
+                if ui
+                    .selectable_label(self.tab == 0, self.tx().lienzo)
+                    .clicked()
+                {
                     self.tab = 0;
                 }
-                if ui.selectable_label(self.tab == 1, self.tx().forma).clicked() {
+                if ui
+                    .selectable_label(self.tab == 1, self.tx().forma)
+                    .clicked()
+                {
                     self.tab = 1;
                 }
-                if ui.selectable_label(self.tab == 2, self.tx().avanzado).clicked() {
+                if ui
+                    .selectable_label(self.tab == 2, self.tx().avanzado)
+                    .clicked()
+                {
                     self.tab = 2;
                 }
-                if ui.selectable_label(self.tab == 3, self.tx().proyecto).clicked() {
+                if ui
+                    .selectable_label(self.tab == 3, self.tx().proyecto)
+                    .clicked()
+                {
                     self.tab = 3;
                 }
             });
@@ -1803,8 +2022,11 @@ impl UiApp {
             let forma = &mut state.formas[a];
 
             match forma.tipo {
-                FormaTipo::Cubo | FormaTipo::Cuboide | FormaTipo::PirCuadrada
-                | FormaTipo::Cilindro | FormaTipo::Cono => {
+                FormaTipo::Cubo
+                | FormaTipo::Cuboide
+                | FormaTipo::PirCuadrada
+                | FormaTipo::Cilindro
+                | FormaTipo::Cono => {
                     ui.horizontal(|ui| {
                         for i in 0..forma.pixeles.len() {
                             let label = format!("{} {}", self.tx().cara, i + 1);
@@ -1986,7 +2208,9 @@ impl UiApp {
             ui.add(egui::Slider::new(&mut state.tam_pincel, 0..=8).text(self.tx().pincel));
 
             ui.horizontal(|ui| {
-                if ui.add_enabled(!bloqueada, egui::Button::new(self.tx().limpiar_cara)).clicked()
+                if ui
+                    .add_enabled(!bloqueada, egui::Button::new(self.tx().limpiar_cara))
+                    .clicked()
                 {
                     let c = state.fill_color;
                     let cs = state.formas[a]
@@ -1997,7 +2221,10 @@ impl UiApp {
                     }
                     state.dirty = true;
                 }
-                if ui.add_enabled(!bloqueada, egui::Button::new(self.tx().llenar_todo)).clicked() {
+                if ui
+                    .add_enabled(!bloqueada, egui::Button::new(self.tx().llenar_todo))
+                    .clicked()
+                {
                     let c = state.color;
                     for cara in state.formas[a].pixeles.iter_mut() {
                         for px in cara.chunks_exact_mut(4) {
@@ -2016,10 +2243,16 @@ impl UiApp {
 
     fn ui_forma_tab(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.subtab == 0, self.tx().basico).clicked() {
+            if ui
+                .selectable_label(self.subtab == 0, self.tx().basico)
+                .clicked()
+            {
                 self.subtab = 0;
             }
-            if ui.selectable_label(self.subtab == 1, self.tx().agrupaciones).clicked() {
+            if ui
+                .selectable_label(self.subtab == 1, self.tx().agrupaciones)
+                .clicked()
+            {
                 self.subtab = 1;
             }
         });
@@ -2087,25 +2320,54 @@ impl UiApp {
 
             // Add button at bottom, with dropdown
             ui.horizontal(|ui| {
-                egui::menu::menu_button(ui, egui::RichText::new(self.tx().agregar).size(18.0), |ui| {
-                    fn add_forma(state: &mut SharedState, tipo: FormaTipo) {
-                        let n = state.formas.len() + 1;
-                        let mut f = FormaData::new(tipo, state.tex_size, format!("Forma {}", n));
-                        f.posicion[0] = state.formas.len() as f32 * 1.5;
-                        state.formas.push(f);
-                        state.forma_activa = state.formas.len() - 1;
-                        state.shape_dirty = true;
-                        state.activa_dirty = true;
-                    }
-                    if ui.button(self.tx().cubo).clicked() { add_forma(state, FormaTipo::Cubo); ui.close_menu(); }
-                    if ui.button(self.tx().cuboide).clicked() { add_forma(state, FormaTipo::Cuboide); ui.close_menu(); }
-                    if ui.button(self.tx().piramide).clicked() { add_forma(state, FormaTipo::PirCuadrada); ui.close_menu(); }
-                    if ui.button(self.tx().esfera).clicked() { add_forma(state, FormaTipo::Esfera); ui.close_menu(); }
-                    if ui.button(self.tx().cilindro).clicked() { add_forma(state, FormaTipo::Cilindro); ui.close_menu(); }
-                    if ui.button(self.tx().cono).clicked() { add_forma(state, FormaTipo::Cono); ui.close_menu(); }
-                    if ui.button(self.tx().capsula).clicked() { add_forma(state, FormaTipo::Capsula); ui.close_menu(); }
-                    if ui.button(self.tx().plano).clicked() { add_forma(state, FormaTipo::Plano); ui.close_menu(); }
-                });
+                egui::menu::menu_button(
+                    ui,
+                    egui::RichText::new(self.tx().agregar).size(18.0),
+                    |ui| {
+                        fn add_forma(state: &mut SharedState, tipo: FormaTipo) {
+                            let n = state.formas.len() + 1;
+                            let mut f =
+                                FormaData::new(tipo, state.tex_size, format!("Forma {}", n));
+                            f.posicion[0] = state.formas.len() as f32 * 1.5;
+                            state.formas.push(f);
+                            state.forma_activa = state.formas.len() - 1;
+                            state.shape_dirty = true;
+                            state.activa_dirty = true;
+                        }
+                        if ui.button(self.tx().cubo).clicked() {
+                            add_forma(state, FormaTipo::Cubo);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().cuboide).clicked() {
+                            add_forma(state, FormaTipo::Cuboide);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().piramide).clicked() {
+                            add_forma(state, FormaTipo::PirCuadrada);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().esfera).clicked() {
+                            add_forma(state, FormaTipo::Esfera);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().cilindro).clicked() {
+                            add_forma(state, FormaTipo::Cilindro);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().cono).clicked() {
+                            add_forma(state, FormaTipo::Cono);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().capsula).clicked() {
+                            add_forma(state, FormaTipo::Capsula);
+                            ui.close_menu();
+                        }
+                        if ui.button(self.tx().plano).clicked() {
+                            add_forma(state, FormaTipo::Plano);
+                            ui.close_menu();
+                        }
+                    },
+                );
             });
 
             ui.separator();
@@ -2120,11 +2382,22 @@ impl UiApp {
             let mut changed = false;
 
             ui.horizontal(|ui| {
-                if ui.button(if forma.bloqueada { self.tx().desbloquear } else { self.tx().bloquear }).clicked()
+                if ui
+                    .button(if forma.bloqueada {
+                        self.tx().desbloquear
+                    } else {
+                        self.tx().bloquear
+                    })
+                    .clicked()
                 {
                     forma.bloqueada = !forma.bloqueada;
                 }
-                if ui.button(if forma.oculta { self.tx().mostrar } else { self.tx().ocultar })
+                if ui
+                    .button(if forma.oculta {
+                        self.tx().mostrar
+                    } else {
+                        self.tx().ocultar
+                    })
                     .clicked()
                 {
                     forma.oculta = !forma.oculta;
@@ -2151,17 +2424,41 @@ impl UiApp {
                     *v = ((*v + delta) * 10.0).round() / 10.0;
                 };
                 ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") { change(&mut forma.posicion[0], -0.1); }
-                ui.add(egui::DragValue::new(&mut forma.posicion[0]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut forma.posicion[0], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut forma.posicion[0], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut forma.posicion[0])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut forma.posicion[0], 0.1);
+                }
                 ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") { change(&mut forma.posicion[1], -0.1); }
-                ui.add(egui::DragValue::new(&mut forma.posicion[1]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut forma.posicion[1], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut forma.posicion[1], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut forma.posicion[1])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut forma.posicion[1], 0.1);
+                }
                 ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") { change(&mut forma.posicion[2], -0.1); }
-                ui.add(egui::DragValue::new(&mut forma.posicion[2]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut forma.posicion[2], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut forma.posicion[2], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut forma.posicion[2])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut forma.posicion[2], 0.1);
+                }
             });
 
             ui.separator();
@@ -2179,17 +2476,44 @@ impl UiApp {
                     *v = ((*v + delta) * 10.0).round() / 10.0;
                 };
                 ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[0], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[0]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[0], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[0], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[0])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[0], 1.0);
+                }
                 ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[1], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[1]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[1], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[1], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[1])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[1], 1.0);
+                }
                 ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[2], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[2]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[2], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[2], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[2])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[2], 1.0);
+                }
             });
             if rot_deg != old_rot {
                 forma.rotacion = [
@@ -2210,7 +2534,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cubo_escala = (forma.cubo_escala - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cubo_escala).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cubo_escala)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cubo_escala = (forma.cubo_escala + 0.1).min(5.0);
                         }
@@ -2231,7 +2559,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cuboide_ancho = (forma.cuboide_ancho - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cuboide_ancho).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cuboide_ancho)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cuboide_ancho = (forma.cuboide_ancho + 0.1).min(5.0);
                         }
@@ -2241,7 +2573,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cuboide_alto = (forma.cuboide_alto - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cuboide_alto).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cuboide_alto)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cuboide_alto = (forma.cuboide_alto + 0.1).min(5.0);
                         }
@@ -2251,7 +2587,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cuboide_profundo = (forma.cuboide_profundo - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cuboide_profundo).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cuboide_profundo)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cuboide_profundo = (forma.cuboide_profundo + 0.1).min(5.0);
                         }
@@ -2273,7 +2613,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.pyramid_scale = (forma.pyramid_scale - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.pyramid_scale).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.pyramid_scale)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.pyramid_scale = (forma.pyramid_scale + 0.1).min(5.0);
                         }
@@ -2291,7 +2635,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.esfera_radio = (forma.esfera_radio - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.esfera_radio).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.esfera_radio)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.esfera_radio = (forma.esfera_radio + 0.1).min(5.0);
                         }
@@ -2313,7 +2661,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cilindro_radio = (forma.cilindro_radio - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cilindro_radio).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cilindro_radio)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cilindro_radio = (forma.cilindro_radio + 0.1).min(5.0);
                         }
@@ -2323,7 +2675,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cilindro_alto = (forma.cilindro_alto - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cilindro_alto).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cilindro_alto)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cilindro_alto = (forma.cilindro_alto + 0.1).min(5.0);
                         }
@@ -2348,7 +2704,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cono_radio = (forma.cono_radio - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cono_radio).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cono_radio)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cono_radio = (forma.cono_radio + 0.1).min(5.0);
                         }
@@ -2358,7 +2718,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.cono_alto = (forma.cono_alto - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.cono_alto).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.cono_alto)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.cono_alto = (forma.cono_alto + 0.1).min(5.0);
                         }
@@ -2383,7 +2747,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.capsula_ancho = (forma.capsula_ancho - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.capsula_ancho).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.capsula_ancho)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.capsula_ancho = (forma.capsula_ancho + 0.1).min(5.0);
                         }
@@ -2393,7 +2761,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.capsula_alto = (forma.capsula_alto - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.capsula_alto).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.capsula_alto)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.capsula_alto = (forma.capsula_alto + 0.1).min(5.0);
                         }
@@ -2417,7 +2789,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.plano_ancho = (forma.plano_ancho - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.plano_ancho).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.plano_ancho)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.plano_ancho = (forma.plano_ancho + 0.1).min(5.0);
                         }
@@ -2427,7 +2803,11 @@ impl UiApp {
                         if self.btn_repeat(ui, "−") {
                             forma.plano_alto = (forma.plano_alto - 0.1).max(0.1);
                         }
-                        ui.add(egui::DragValue::new(&mut forma.plano_alto).speed(0.05).range(0.1..=5.0));
+                        ui.add(
+                            egui::DragValue::new(&mut forma.plano_alto)
+                                .speed(0.05)
+                                .range(0.1..=5.0),
+                        );
                         if self.btn_repeat(ui, "+") {
                             forma.plano_alto = (forma.plano_alto + 0.1).min(5.0);
                         }
@@ -2443,16 +2823,28 @@ impl UiApp {
             let mat_old = forma.material;
             let mat = forma.material;
             ui.horizontal(|ui| {
-                if ui.selectable_label(mat == MaterialTipo::Plastico, self.tx().mat_plastico).clicked() {
+                if ui
+                    .selectable_label(mat == MaterialTipo::Plastico, self.tx().mat_plastico)
+                    .clicked()
+                {
                     forma.material = MaterialTipo::Plastico;
                 }
-                if ui.selectable_label(mat == MaterialTipo::Metal, self.tx().mat_metal).clicked() {
+                if ui
+                    .selectable_label(mat == MaterialTipo::Metal, self.tx().mat_metal)
+                    .clicked()
+                {
                     forma.material = MaterialTipo::Metal;
                 }
-                if ui.selectable_label(mat == MaterialTipo::Mate, self.tx().mat_mate).clicked() {
+                if ui
+                    .selectable_label(mat == MaterialTipo::Mate, self.tx().mat_mate)
+                    .clicked()
+                {
                     forma.material = MaterialTipo::Mate;
                 }
-                if ui.selectable_label(mat == MaterialTipo::Espejo, self.tx().mat_espejo).clicked() {
+                if ui
+                    .selectable_label(mat == MaterialTipo::Espejo, self.tx().mat_espejo)
+                    .clicked()
+                {
                     forma.material = MaterialTipo::Espejo;
                 }
             });
@@ -2531,17 +2923,41 @@ impl UiApp {
             ui.horizontal(|ui| {
                 let change = |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
                 ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.posicion[0], -0.1); }
-                ui.add(egui::DragValue::new(&mut grupo.posicion[0]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.posicion[0], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.posicion[0], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.posicion[0])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.posicion[0], 0.1);
+                }
                 ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.posicion[1], -0.1); }
-                ui.add(egui::DragValue::new(&mut grupo.posicion[1]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.posicion[1], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.posicion[1], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.posicion[1])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.posicion[1], 0.1);
+                }
                 ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.posicion[2], -0.1); }
-                ui.add(egui::DragValue::new(&mut grupo.posicion[2]).speed(0.05).range(-10.0..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.posicion[2], 0.1); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.posicion[2], -0.1);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.posicion[2])
+                        .speed(0.05)
+                        .range(-10.0..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.posicion[2], 0.1);
+                }
             });
 
             ui.separator();
@@ -2559,17 +2975,44 @@ impl UiApp {
                     *v = ((*v + delta) * 10.0).round() / 10.0;
                 };
                 ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[0], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[0]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[0], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[0], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[0])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[0], 1.0);
+                }
                 ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[1], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[1]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[1], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[1], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[1])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[1], 1.0);
+                }
                 ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") { change(&mut rot_deg[2], -1.0); }
-                ui.add(egui::DragValue::new(&mut rot_deg[2]).speed(0.5).range(-180.0..=180.0).suffix("°"));
-                if self.btn_repeat(ui, "+") { change(&mut rot_deg[2], 1.0); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut rot_deg[2], -1.0);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut rot_deg[2])
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut rot_deg[2], 1.0);
+                }
             });
             if rot_deg != old_rot {
                 grupo.rotacion = [
@@ -2590,17 +3033,41 @@ impl UiApp {
                     *v = ((*v + delta) * 100.0).round() / 100.0;
                 };
                 ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.escala[0], -0.05); }
-                ui.add(egui::DragValue::new(&mut grupo.escala[0]).speed(0.01).range(0.1..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.escala[0], 0.05); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.escala[0], -0.05);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.escala[0])
+                        .speed(0.01)
+                        .range(0.1..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.escala[0], 0.05);
+                }
                 ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.escala[1], -0.05); }
-                ui.add(egui::DragValue::new(&mut grupo.escala[1]).speed(0.01).range(0.1..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.escala[1], 0.05); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.escala[1], -0.05);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.escala[1])
+                        .speed(0.01)
+                        .range(0.1..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.escala[1], 0.05);
+                }
                 ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") { change(&mut grupo.escala[2], -0.05); }
-                ui.add(egui::DragValue::new(&mut grupo.escala[2]).speed(0.01).range(0.1..=10.0));
-                if self.btn_repeat(ui, "+") { change(&mut grupo.escala[2], 0.05); }
+                if self.btn_repeat(ui, "−") {
+                    change(&mut grupo.escala[2], -0.05);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut grupo.escala[2])
+                        .speed(0.01)
+                        .range(0.1..=10.0),
+                );
+                if self.btn_repeat(ui, "+") {
+                    change(&mut grupo.escala[2], 0.05);
+                }
             });
             if grupo.escala != old_escala {
                 state.dirty = true;
@@ -2610,11 +3077,7 @@ impl UiApp {
 
             // Miembros del grupo
             ui.label(self.tx().miembros);
-            let miembro_count = state
-                .formas
-                .iter()
-                .filter(|f| f.grupo == Some(g))
-                .count();
+            let miembro_count = state.formas.iter().filter(|f| f.grupo == Some(g)).count();
             if miembro_count == 0 {
                 ui.label(self.tx().ninguno);
             }
@@ -2763,9 +3226,24 @@ impl UiApp {
             ui.separator();
             ui.label("Language:");
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.lang == Lang::Es, "Español").clicked() { self.lang = Lang::Es; }
-                if ui.selectable_label(self.lang == Lang::En, "English").clicked() { self.lang = Lang::En; }
-                if ui.selectable_label(self.lang == Lang::Fr, "Français").clicked() { self.lang = Lang::Fr; }
+                if ui
+                    .selectable_label(self.lang == Lang::Es, "Español")
+                    .clicked()
+                {
+                    self.lang = Lang::Es;
+                }
+                if ui
+                    .selectable_label(self.lang == Lang::En, "English")
+                    .clicked()
+                {
+                    self.lang = Lang::En;
+                }
+                if ui
+                    .selectable_label(self.lang == Lang::Fr, "Français")
+                    .clicked()
+                {
+                    self.lang = Lang::Fr;
+                }
             });
         });
     }
@@ -2787,8 +3265,7 @@ impl UiApp {
                     } else {
                         state.project_name.trim().to_string()
                     };
-                    let path = proyectos_dir()
-                        .join(format!("{}.glb", sanitize_filename(&nombre)));
+                    let path = proyectos_dir().join(format!("{}.glb", sanitize_filename(&nombre)));
                     hacer_visible_todo(state);
                     match exportar_glb(state, &path) {
                         Ok(msg) => state.mensaje = msg,
@@ -2837,8 +3314,7 @@ impl UiApp {
                     .show(ui, |ui| {
                         for nombre in &proyectos {
                             if ui.selectable_label(false, nombre).clicked() {
-                                let path = proyectos_dir()
-                                    .join(format!("{}.glb", nombre));
+                                let path = proyectos_dir().join(format!("{}.glb", nombre));
                                 match importar_glb(&path) {
                                     Ok(data) => {
                                         let nombre = nombre.clone();
@@ -2980,16 +3456,27 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
     }
 
     fn mesh_desde_datos(m: &MallaDatos) -> Rc<RefCell<Mesh>> {
-        let vertices: Vec<na::Point3<f32>> =
-            m.pos.iter().map(|p| na::Point3::new(p[0], p[1], p[2])).collect();
-        let normals: Vec<na::Vector3<f32>> =
-            m.normals.iter().map(|n| na::Vector3::new(n[0], n[1], n[2])).collect();
-        let uvs: Vec<na::Point2<f32>> =
-            m.uvs.iter().map(|u| na::Point2::new(u[0], u[1])).collect();
+        let vertices: Vec<na::Point3<f32>> = m
+            .pos
+            .iter()
+            .map(|p| na::Point3::new(p[0], p[1], p[2]))
+            .collect();
+        let normals: Vec<na::Vector3<f32>> = m
+            .normals
+            .iter()
+            .map(|n| na::Vector3::new(n[0], n[1], n[2]))
+            .collect();
+        let uvs: Vec<na::Point2<f32>> = m.uvs.iter().map(|u| na::Point2::new(u[0], u[1])).collect();
         let indices: Vec<na::Point3<VertexIndex>> = m
             .indices
             .chunks_exact(3)
-            .map(|t| na::Point3::new(t[0] as VertexIndex, t[1] as VertexIndex, t[2] as VertexIndex))
+            .map(|t| {
+                na::Point3::new(
+                    t[0] as VertexIndex,
+                    t[1] as VertexIndex,
+                    t[2] as VertexIndex,
+                )
+            })
             .collect();
         let mesh = Mesh::new(vertices, indices, Some(normals), Some(uvs), false);
         Rc::new(RefCell::new(mesh))
@@ -3028,13 +3515,22 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
         Rc::new(RefCell::new(mesh))
     }
 
-    fn rebuild_shapes(state: &SharedState, root: &mut SceneNode) -> (Vec<ShapeGroup>, Vec<SceneNode>) {
+    fn rebuild_shapes(
+        state: &SharedState,
+        root: &mut SceneNode,
+    ) -> (Vec<ShapeGroup>, Vec<SceneNode>) {
         let mut grupo_nodes = Vec::new();
         for g in &state.grupos {
             let mut n = root.add_group();
-            n.set_local_translation(na::Translation3::new(g.posicion[0], g.posicion[1], g.posicion[2]));
+            n.set_local_translation(na::Translation3::new(
+                g.posicion[0],
+                g.posicion[1],
+                g.posicion[2],
+            ));
             n.set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                g.rotacion[0], g.rotacion[1], g.rotacion[2],
+                g.rotacion[0],
+                g.rotacion[1],
+                g.rotacion[2],
             ));
             n.set_local_scale(g.escala[0], g.escala[1], g.escala[2]);
             grupo_nodes.push(n);
@@ -3054,9 +3550,11 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
                 forma.posicion[1],
                 forma.posicion[2],
             ));
-            group.set_local_rotation(
-                na::UnitQuaternion::from_euler_angles(forma.rotacion[0], forma.rotacion[1], forma.rotacion[2]),
-            );
+            group.set_local_rotation(na::UnitQuaternion::from_euler_angles(
+                forma.rotacion[0],
+                forma.rotacion[1],
+                forma.rotacion[2],
+            ));
             let mut nodes = Vec::new();
             let mut textures = Vec::new();
             match forma.tipo {
@@ -3076,13 +3574,14 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
                     if let Some(mallas) = mallas_forma(forma) {
                         for (i, malla) in mallas.iter().enumerate() {
                             let mesh = mesh_desde_datos(malla);
-                            let mut node =
-                                group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
+                            let mut node = group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
                             if forma.tipo == FormaTipo::Plano {
                                 node.enable_backface_culling(false);
                             }
-                            let tex =
-                                crear_textura(&forma.pixeles[i.min(forma.pixeles.len() - 1)], state.tex_size);
+                            let tex = crear_textura(
+                                &forma.pixeles[i.min(forma.pixeles.len() - 1)],
+                                state.tex_size,
+                            );
                             node.set_texture(tex.clone());
                             node.set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
                             node.set_material(mat.clone());
@@ -3132,12 +3631,16 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
         // Update group transforms each frame
         for (gi, g) in state_.grupos.iter().enumerate() {
             if gi < grupo_nodes.len() {
-                grupo_nodes[gi]
-                    .set_local_translation(na::Translation3::new(g.posicion[0], g.posicion[1], g.posicion[2]));
-                grupo_nodes[gi]
-                    .set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                        g.rotacion[0], g.rotacion[1], g.rotacion[2],
-                    ));
+                grupo_nodes[gi].set_local_translation(na::Translation3::new(
+                    g.posicion[0],
+                    g.posicion[1],
+                    g.posicion[2],
+                ));
+                grupo_nodes[gi].set_local_rotation(na::UnitQuaternion::from_euler_angles(
+                    g.rotacion[0],
+                    g.rotacion[1],
+                    g.rotacion[2],
+                ));
                 grupo_nodes[gi].set_local_scale(g.escala[0], g.escala[1], g.escala[2]);
             }
         }
@@ -3154,9 +3657,11 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
                     ));
                 shape_groups[i]
                     .group
-                    .set_local_rotation(
-                        na::UnitQuaternion::from_euler_angles(forma.rotacion[0], forma.rotacion[1], forma.rotacion[2]),
-                    );
+                    .set_local_rotation(na::UnitQuaternion::from_euler_angles(
+                        forma.rotacion[0],
+                        forma.rotacion[1],
+                        forma.rotacion[2],
+                    ));
                 shape_groups[i].group.set_visible(!forma.oculta);
             }
         }
@@ -3269,7 +3774,9 @@ mod tests {
         state.formas[0].nombre = "Cubo pintado".into();
         state.formas[0].posicion = [0.5, -1.0, 2.0];
         state.formas[0].rotacion = [0.2, 0.5, -0.3];
-        state.formas.push(FormaData::new(FormaTipo::Esfera, 8, "Mi esfera".into()));
+        state
+            .formas
+            .push(FormaData::new(FormaTipo::Esfera, 8, "Mi esfera".into()));
         state.formas[1].esfera_radio = 1.5;
         state.formas[1].segmentos = 12;
         state.formas[1].posicion = [1.0, 2.0, 3.0];
@@ -3329,7 +3836,9 @@ mod tests {
     fn exportar_grupos_como_jerarquia() {
         let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
         let mut state = SharedState::new(8, paleta);
-        state.formas.push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
+        state
+            .formas
+            .push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
 
         let g = state.crear_grupo();
         state.grupos[g].nombre = "G".into();
@@ -3438,7 +3947,11 @@ mod tests {
                 }
                 let indices = &m.indices;
                 for tri in indices.chunks_exact(3) {
-                    let (a, b, c) = (m.pos[tri[0] as usize], m.pos[tri[1] as usize], m.pos[tri[2] as usize]);
+                    let (a, b, c) = (
+                        m.pos[tri[0] as usize],
+                        m.pos[tri[1] as usize],
+                        m.pos[tri[2] as usize],
+                    );
                     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                     let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
                     let n = [
