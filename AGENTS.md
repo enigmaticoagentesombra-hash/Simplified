@@ -124,6 +124,7 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - **Resolución**: `redimensionar_pixeles` escala proporcionalmente (vecino más cercano) en vez de recortar/estirar la esquina; al cambiar resolución el hilo 3D recrea las texturas de **todas** las formas (antes solo la activa, dejando el resto con textura de tamaño viejo).
 - **Texturas al pintar**: se hace `tex_sub_image2d` sobre la textura existente para todos los tipos (antes esfera/cápsula/plano creaban una textura nueva por fotograma, fugando memoria).
 - **Limpieza**: eliminado `colores_ini` (código muerto); la etiqueta "Nombre:" usa la traducción (`self.tx().nombre`).
+- **Limpieza de código (2ª pasada)**: `cargo fmt` en todo el archivo; `ui_forma` deduplicado con `param_f32()` y `param_segmentos()` (una fila de parámetro en vez de copiarla para cada tipo); selector de material en bucle; eliminados los campos muertos `activa_dirty` y `nuevo_tex_size` (se escribían pero nunca se leían); `cargo clippy` sin avisos; mapa del archivo en la cabecera (`//!`) y banners de sección para Geometría y Persistencia.
 
 ## Plan del ecosistema Simplified (decidido, pendiente de ejecutar)
 - Un solo repositorio (monorepo) con un **workspace** de Cargo y dos aplicaciones.

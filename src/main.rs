@@ -1,3 +1,19 @@
+//! Simplified 3D — modelador y pintor de assets 3D simples.
+//!
+//! Todo el programa vive en este archivo. Para orientarse, el orden es:
+//!
+//! 1. **Tipos del proyecto**: `FormaTipo`, `GrupoData`, `MaterialTipo`, `FormaData`.
+//! 2. **Materiales**: shader propio (`PBR_*_SRC`) y `Matpbr`.
+//! 3. **Geometría**: generadores de mallas (`malla_*`, `mallas_*`).
+//! 4. **Estado compartido**: `SharedState` y utilidades (`redimensionar_pixeles`).
+//! 5. **Persistencia**: exportar/importar `.glb` y listar proyectos.
+//! 6. **Interfaz**: `UiApp` (eframe/egui) y traducciones.
+//! 7. **Visor 3D**: `usar_kiss3d`.
+//! 8. **Tests**.
+//!
+//! Hilos: la interfaz corre en el hilo principal y el visor 3D en otro;
+//! ambos comparten el estado con `Arc<Mutex<SharedState>>`.
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -383,6 +399,9 @@ fn material_pbr(
     )?))))
 }
 
+// ============================================================
+// Geometría: generación de mallas
+// ============================================================
 fn default_shape_data(tipo: FormaTipo) -> (Vec<[f32; 3]>, Vec<Vec<usize>>) {
     match tipo {
         FormaTipo::Cubo => (
@@ -923,8 +942,6 @@ struct SharedState {
     project_name: String,
     project_path: Option<PathBuf>,
     shape_dirty: bool,
-    activa_dirty: bool,
-    nuevo_tex_size: usize,
     grupos: Vec<GrupoData>,
 }
 
@@ -945,8 +962,6 @@ impl SharedState {
             project_name: String::from("mi_proyecto"),
             project_path: None,
             shape_dirty: true,
-            activa_dirty: true,
-            nuevo_tex_size: tex_size,
             grupos: Vec::new(),
         }
     }
@@ -1031,6 +1046,9 @@ fn sanitize_filename(s: &str) -> String {
         .collect()
 }
 
+// ============================================================
+// Persistencia: exportar / importar proyectos .glb
+// ============================================================
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -1514,14 +1532,12 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     state.formas = data.formas;
     state.forma_activa = data.forma_activa.min(state.formas.len().saturating_sub(1));
     state.tex_size = data.tex_size;
-    state.nuevo_tex_size = data.tex_size;
     state.paleta = data.paleta;
     state.fill_color = data.fill_color;
     state.grupos = data.grupos;
     state.project_name = nombre;
     state.project_path = Some(path);
     state.shape_dirty = true;
-    state.activa_dirty = true;
     state.dirty = true;
     state.res_dirty = true;
     // Un proyecto se abre siempre con todo visible, aunque el archivo guardado
@@ -2012,6 +2028,33 @@ impl UiApp {
         self.btn_held(ui, &btn)
     }
 
+    /// Una fila de parámetro numérico: etiqueta, botón −, campo editable y
+    /// botón +. Devuelve `true` si el valor cambió.
+    fn param_f32(&mut self, ui: &mut egui::Ui, etiqueta: &str, valor: &mut f32) -> bool {
+        let antes = *valor;
+        ui.horizontal(|ui| {
+            ui.label(etiqueta);
+            if self.btn_repeat(ui, "−") {
+                *valor = (*valor - 0.1).max(0.1);
+            }
+            ui.add(egui::DragValue::new(valor).speed(0.05).range(0.1..=5.0));
+            if self.btn_repeat(ui, "+") {
+                *valor = (*valor + 0.1).min(5.0);
+            }
+        });
+        *valor != antes
+    }
+
+    /// Fila del deslizador de segmentos (8..=64). Devuelve `true` si cambió.
+    fn param_segmentos(&mut self, ui: &mut egui::Ui, valor: &mut usize) -> bool {
+        let antes = *valor;
+        ui.horizontal(|ui| {
+            ui.label(self.tx().segmentos);
+            ui.add(egui::Slider::new(valor, 8..=64).text(""));
+        });
+        *valor != antes
+    }
+
     fn ui_lienzo(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(format!("{} {}", self.tx().pintando, state.forma().nombre));
@@ -2279,7 +2322,6 @@ impl UiApp {
                         .clicked()
                     {
                         state.forma_activa = i;
-                        state.activa_dirty = true;
                     }
                     let badge = match state.formas[i].tipo {
                         FormaTipo::Cubo => self.tx().cubo,
@@ -2302,7 +2344,6 @@ impl UiApp {
                         state.formas.insert(i + 1, f);
                         state.forma_activa = i + 1;
                         state.shape_dirty = true;
-                        state.activa_dirty = true;
                     }
                 });
             }
@@ -2315,7 +2356,6 @@ impl UiApp {
                 }
                 state.formas.remove(i);
                 state.shape_dirty = true;
-                state.activa_dirty = true;
             }
 
             // Add button at bottom, with dropdown
@@ -2332,7 +2372,6 @@ impl UiApp {
                             state.formas.push(f);
                             state.forma_activa = state.formas.len() - 1;
                             state.shape_dirty = true;
-                            state.activa_dirty = true;
                         }
                         if ui.button(self.tx().cubo).clicked() {
                             add_forma(state, FormaTipo::Cubo);
@@ -2525,327 +2564,76 @@ impl UiApp {
 
             ui.separator();
 
-            // Parámetros según tipo
+            let tx = self.tx();
+
+            // Parámetros según tipo. Cada fila es la misma pieza de interfaz,
+            // así que vive en `param_f32` / `param_segmentos` en vez de estar
+            // copiada para cada forma.
             match forma.tipo {
                 FormaTipo::Cubo => {
-                    let old = forma.cubo_escala;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().escala);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cubo_escala = (forma.cubo_escala - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cubo_escala)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cubo_escala = (forma.cubo_escala + 0.1).min(5.0);
-                        }
-                    });
-                    if forma.cubo_escala != old {
+                    if self.param_f32(ui, tx.escala, &mut forma.cubo_escala) {
                         forma.actualizar_vertices();
                         changed = true;
                     }
                 }
                 FormaTipo::Cuboide => {
-                    let old = (
-                        forma.cuboide_ancho,
-                        forma.cuboide_alto,
-                        forma.cuboide_profundo,
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().ancho);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cuboide_ancho = (forma.cuboide_ancho - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cuboide_ancho)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cuboide_ancho = (forma.cuboide_ancho + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().alto);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cuboide_alto = (forma.cuboide_alto - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cuboide_alto)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cuboide_alto = (forma.cuboide_alto + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().profundo);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cuboide_profundo = (forma.cuboide_profundo - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cuboide_profundo)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cuboide_profundo = (forma.cuboide_profundo + 0.1).min(5.0);
-                        }
-                    });
-                    if (
-                        forma.cuboide_ancho,
-                        forma.cuboide_alto,
-                        forma.cuboide_profundo,
-                    ) != old
-                    {
+                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.cuboide_ancho);
+                    c |= self.param_f32(ui, tx.alto, &mut forma.cuboide_alto);
+                    c |= self.param_f32(ui, tx.profundo, &mut forma.cuboide_profundo);
+                    if c {
                         forma.actualizar_vertices();
                         changed = true;
                     }
                 }
                 FormaTipo::PirCuadrada => {
-                    let old = forma.pyramid_scale;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().escala);
-                        if self.btn_repeat(ui, "−") {
-                            forma.pyramid_scale = (forma.pyramid_scale - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.pyramid_scale)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.pyramid_scale = (forma.pyramid_scale + 0.1).min(5.0);
-                        }
-                    });
-                    if forma.pyramid_scale != old {
+                    if self.param_f32(ui, tx.escala, &mut forma.pyramid_scale) {
                         forma.actualizar_vertices();
                         changed = true;
                     }
                 }
                 FormaTipo::Esfera => {
-                    let old_r = forma.esfera_radio;
-                    let old_s = forma.segmentos;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().radio);
-                        if self.btn_repeat(ui, "−") {
-                            forma.esfera_radio = (forma.esfera_radio - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.esfera_radio)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.esfera_radio = (forma.esfera_radio + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().segmentos);
-                        ui.add(egui::Slider::new(&mut forma.segmentos, 8..=64).text(""));
-                    });
-                    if forma.esfera_radio != old_r || forma.segmentos != old_s {
-                        changed = true;
-                    }
+                    let mut c = self.param_f32(ui, tx.radio, &mut forma.esfera_radio);
+                    c |= self.param_segmentos(ui, &mut forma.segmentos);
+                    changed |= c;
                 }
                 FormaTipo::Cilindro => {
-                    let old_r = forma.cilindro_radio;
-                    let old_h = forma.cilindro_alto;
-                    let old_s = forma.segmentos;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().radio);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cilindro_radio = (forma.cilindro_radio - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cilindro_radio)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cilindro_radio = (forma.cilindro_radio + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().alto);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cilindro_alto = (forma.cilindro_alto - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cilindro_alto)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cilindro_alto = (forma.cilindro_alto + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().segmentos);
-                        ui.add(egui::Slider::new(&mut forma.segmentos, 8..=64).text(""));
-                    });
-                    if forma.cilindro_radio != old_r
-                        || forma.cilindro_alto != old_h
-                        || forma.segmentos != old_s
-                    {
-                        changed = true;
-                    }
+                    let mut c = self.param_f32(ui, tx.radio, &mut forma.cilindro_radio);
+                    c |= self.param_f32(ui, tx.alto, &mut forma.cilindro_alto);
+                    c |= self.param_segmentos(ui, &mut forma.segmentos);
+                    changed |= c;
                 }
                 FormaTipo::Cono => {
-                    let old_r = forma.cono_radio;
-                    let old_h = forma.cono_alto;
-                    let old_s = forma.segmentos;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().radio_base);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cono_radio = (forma.cono_radio - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cono_radio)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cono_radio = (forma.cono_radio + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().alto);
-                        if self.btn_repeat(ui, "−") {
-                            forma.cono_alto = (forma.cono_alto - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.cono_alto)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.cono_alto = (forma.cono_alto + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().segmentos);
-                        ui.add(egui::Slider::new(&mut forma.segmentos, 8..=64).text(""));
-                    });
-                    if forma.cono_radio != old_r
-                        || forma.cono_alto != old_h
-                        || forma.segmentos != old_s
-                    {
-                        changed = true;
-                    }
+                    let mut c = self.param_f32(ui, tx.radio_base, &mut forma.cono_radio);
+                    c |= self.param_f32(ui, tx.alto, &mut forma.cono_alto);
+                    c |= self.param_segmentos(ui, &mut forma.segmentos);
+                    changed |= c;
                 }
                 FormaTipo::Capsula => {
-                    let old_w = forma.capsula_ancho;
-                    let old_h = forma.capsula_alto;
-                    let old_s = forma.segmentos;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().ancho);
-                        if self.btn_repeat(ui, "−") {
-                            forma.capsula_ancho = (forma.capsula_ancho - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.capsula_ancho)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.capsula_ancho = (forma.capsula_ancho + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().alto);
-                        if self.btn_repeat(ui, "−") {
-                            forma.capsula_alto = (forma.capsula_alto - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.capsula_alto)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.capsula_alto = (forma.capsula_alto + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().segmentos);
-                        ui.add(egui::Slider::new(&mut forma.segmentos, 8..=64).text(""));
-                    });
-                    if forma.capsula_ancho != old_w
-                        || forma.capsula_alto != old_h
-                        || forma.segmentos != old_s
-                    {
-                        changed = true;
-                    }
+                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.capsula_ancho);
+                    c |= self.param_f32(ui, tx.alto, &mut forma.capsula_alto);
+                    c |= self.param_segmentos(ui, &mut forma.segmentos);
+                    changed |= c;
                 }
                 FormaTipo::Plano => {
-                    let old_w = forma.plano_ancho;
-                    let old_h = forma.plano_alto;
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().ancho);
-                        if self.btn_repeat(ui, "−") {
-                            forma.plano_ancho = (forma.plano_ancho - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.plano_ancho)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.plano_ancho = (forma.plano_ancho + 0.1).min(5.0);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().alto);
-                        if self.btn_repeat(ui, "−") {
-                            forma.plano_alto = (forma.plano_alto - 0.1).max(0.1);
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut forma.plano_alto)
-                                .speed(0.05)
-                                .range(0.1..=5.0),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            forma.plano_alto = (forma.plano_alto + 0.1).min(5.0);
-                        }
-                    });
-                    if forma.plano_ancho != old_w || forma.plano_alto != old_h {
-                        changed = true;
-                    }
+                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.plano_ancho);
+                    c |= self.param_f32(ui, tx.alto, &mut forma.plano_alto);
+                    changed |= c;
                 }
             }
 
             ui.separator();
-            ui.label(self.tx().material);
+            ui.label(tx.material);
             let mat_old = forma.material;
-            let mat = forma.material;
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(mat == MaterialTipo::Plastico, self.tx().mat_plastico)
-                    .clicked()
-                {
-                    forma.material = MaterialTipo::Plastico;
-                }
-                if ui
-                    .selectable_label(mat == MaterialTipo::Metal, self.tx().mat_metal)
-                    .clicked()
-                {
-                    forma.material = MaterialTipo::Metal;
-                }
-                if ui
-                    .selectable_label(mat == MaterialTipo::Mate, self.tx().mat_mate)
-                    .clicked()
-                {
-                    forma.material = MaterialTipo::Mate;
-                }
-                if ui
-                    .selectable_label(mat == MaterialTipo::Espejo, self.tx().mat_espejo)
-                    .clicked()
-                {
-                    forma.material = MaterialTipo::Espejo;
+                for (tipo, texto) in [
+                    (MaterialTipo::Plastico, tx.mat_plastico),
+                    (MaterialTipo::Metal, tx.mat_metal),
+                    (MaterialTipo::Mate, tx.mat_mate),
+                    (MaterialTipo::Espejo, tx.mat_espejo),
+                ] {
+                    if ui.selectable_label(forma.material == tipo, texto).clicked() {
+                        forma.material = tipo;
+                    }
                 }
             });
             if forma.material != mat_old {
@@ -3671,9 +3459,8 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
         // Si solo se hiciera la de la forma activa, las demás quedarían con una
         // textura de tamaño antiguo y se corromperían al pintarlas luego.
         if state_.res_dirty {
-            for i in 0..shape_groups.len() {
+            for (i, sg) in shape_groups.iter_mut().enumerate() {
                 let f = &state_.formas[i];
-                let sg = &mut shape_groups[i];
                 sg.textures.clear();
                 for j in 0..sg.nodes.len() {
                     let idx = j.min(f.pixeles.len() - 1);
