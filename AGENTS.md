@@ -1,4 +1,4 @@
-# Modelador 3D - Proyecto
+# Simplified 3D - Proyecto
 
 App en Rust para modelar y pintar assets 3D simples.
 
@@ -57,9 +57,10 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Scroll vertical en todas las pestañas
 
 ## UI - Pestaña Proyecto
-- Guardar y cargar proyectos como un solo `.glb` en `~/Desktop/modelador_proyectos/<nombre>.glb`
+- Guardar y cargar proyectos como un solo `.glb` en `simplified_proyectos/<nombre>.glb` dentro de la carpeta del programa (`env!("CARGO_MANIFEST_DIR")`)
 - Nombre de proyecto editable (se sanitiza para el nombre de archivo)
 - "Guardar cambios" sobrescribe el mismo `.glb`
+- Ocultar es temporal: al guardar (manual o autosave) y al abrir un proyecto se llama a `hacer_visible_todo`, así que `oculta` nunca se persiste
 - Autosave: si hay un proyecto ya guardado (`project_path`), EL autoguardado está activo (`autosave_activo`, por defecto desactivado, con toggle ON/OFF en la pestaña Proyecto) y `state.dirty` hace un cambio, se exporta automáticamente tras un debounce de 1.5s (se detecta el flanco de `dirty` con `prev_dirty`; campos `autosave_pend`/`autosave_start`/`prev_dirty` en `UiApp`)
 - Lista de proyectos guardados (solo archivos `.glb`)
 - Los proyectos antiguos (carpeta JSON+PNG+OBJ+MTL) ya no se listan ni se cargan
@@ -101,6 +102,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Las texturas 3D se voltean verticalmente al subirse a GPU (`flip_vertical_in_place`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
 - Exportación GLB: cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
+- Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
 - Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): `malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
 - La sky dome usa `malla_esfera(50,32)` con normales negadas (hacia adentro) para verse iluminada desde dentro

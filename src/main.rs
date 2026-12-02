@@ -957,15 +957,15 @@ fn redimensionar_pixeles(pixeles: &mut [Vec<u8>], old_size: usize, new_size: usi
     }
 }
 
-fn desktop_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    for dir in &["Escritorio", "Desktop", "桌面"] {
-        let p = PathBuf::from(&home).join(dir);
-        if p.is_dir() {
-            return p;
-        }
-    }
-    PathBuf::from(&home)
+/// Carpeta donde se guardan los proyectos: `simplified_proyectos`, dentro de
+/// la carpeta del programa (la que contiene `Cargo.toml`).
+///
+/// `env!("CARGO_MANIFEST_DIR")` se resuelve al compilar y deja escrita esa
+/// ruta dentro del ejecutable. Es cómodo mientras se trabaja en este equipo;
+/// si algún día se distribuye el programa a otra máquina, habrá que cambiar
+/// esto por una carpeta junto al ejecutable.
+fn proyectos_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("simplified_proyectos")
 }
 
 fn sanitize_filename(s: &str) -> String {
@@ -1178,6 +1178,8 @@ fn exportar_glb(state: &SharedState, path: &Path) -> Result<String, String> {
     let mut nodes: Vec<serde_json::Value> = Vec::new();
     let mut meshes: Vec<serde_json::Value> = Vec::new();
     let mut scene_nodes: Vec<u32> = Vec::new();
+    // Índice del nodo glTF de cada forma, en el mismo orden que `state.formas`.
+    let mut nodos_de_forma: Vec<u32> = Vec::new();
 
     for forma in &state.formas {
         let base = sanitize_filename(&forma.nombre);
@@ -1276,14 +1278,38 @@ fn exportar_glb(state: &SharedState, path: &Path) -> Result<String, String> {
             "primitives": prims,
         }));
         let q = euler_a_quaternion(forma.rotacion[0], forma.rotacion[1], forma.rotacion[2]);
-        let node_idx = nodes.len();
+        let node_idx = nodes.len() as u32;
         nodes.push(serde_json::json!({
             "name": forma.nombre,
             "translation": [forma.posicion[0], forma.posicion[1], forma.posicion[2]],
             "rotation": q,
             "mesh": mesh_idx,
         }));
-        scene_nodes.push(node_idx as u32);
+        nodos_de_forma.push(node_idx);
+    }
+
+    // Jerarquía de grupos: en el visor, una forma dentro de un grupo cuelga de
+    // un nodo "grupo" (raíz → grupo → forma). En el GLB hacemos lo mismo para
+    // que al abrirlo en Blender/Unity quede en el mismo sitio que se ve.
+    let mut hijos_de_grupo: Vec<Vec<u32>> = vec![Vec::new(); state.grupos.len()];
+    for (i, forma) in state.formas.iter().enumerate() {
+        match forma.grupo {
+            Some(g) if g < state.grupos.len() => hijos_de_grupo[g].push(nodos_de_forma[i]),
+            // Forma suelta (sin grupo): cuelga directamente de la raíz.
+            _ => scene_nodes.push(nodos_de_forma[i]),
+        }
+    }
+    for (gi, grupo) in state.grupos.iter().enumerate() {
+        let q = euler_a_quaternion(grupo.rotacion[0], grupo.rotacion[1], grupo.rotacion[2]);
+        let node_idx = nodes.len() as u32;
+        nodes.push(serde_json::json!({
+            "name": grupo.nombre,
+            "translation": [grupo.posicion[0], grupo.posicion[1], grupo.posicion[2]],
+            "rotation": q,
+            "scale": [grupo.escala[0], grupo.escala[1], grupo.escala[2]],
+            "children": hijos_de_grupo[gi].clone(),
+        }));
+        scene_nodes.push(node_idx);
     }
 
     let data = ProjectData {
@@ -1379,6 +1405,14 @@ fn importar_glb(path: &Path) -> Result<ProjectData, String> {
         .map_err(|e| format!("Error al leer el proyecto: {}", e))
 }
 
+/// "Ocultar" es solo una ayuda temporal mientras se edita: nunca se guarda.
+/// Al guardar (o al abrir un proyecto) todas las formas vuelven a verse.
+fn hacer_visible_todo(state: &mut SharedState) {
+    for forma in &mut state.formas {
+        forma.oculta = false;
+    }
+}
+
 fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, path: PathBuf) {
     state.formas = data.formas;
     state.forma_activa = data.forma_activa.min(state.formas.len().saturating_sub(1));
@@ -1393,10 +1427,13 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     state.activa_dirty = true;
     state.dirty = true;
     state.res_dirty = true;
+    // Un proyecto se abre siempre con todo visible, aunque el archivo guardado
+    // tuviera formas ocultas.
+    hacer_visible_todo(state);
 }
 
 fn listar_proyectos() -> Vec<String> {
-    let dir = desktop_dir().join("modelador_proyectos");
+    let dir = proyectos_dir();
     if !dir.is_dir() {
         return Vec::new();
     }
@@ -1437,7 +1474,11 @@ fn main() {
 
     let state = Arc::new(Mutex::new(SharedState::new(&colores_ini, 8, paleta_ini)));
     let state_3d = state.clone();
-    let hilo_3d = std::thread::spawn(move || usar_kiss3d(state_3d));
+
+    // El hilo 3D vive en segundo plano mientras la app esté abierta.
+    // No lo esperamos con join(): al cerrar la ventana de la UI el proceso
+    // termina y el hilo muere con él.
+    std::thread::spawn(move || usar_kiss3d(state_3d));
 
     let app = UiApp {
         state,
@@ -1458,31 +1499,11 @@ fn main() {
         btn_last: 0.0,
         lang: Lang::Es,
     };
-    let icon_img = image::load_from_memory(include_bytes!("../Icono/Simplified3D.png"))
-        .map(|i| i.into_rgba8());
-    let icon = icon_img.map(|img| {
-        let w = img.width();
-        let h = img.height();
-        egui::IconData {
-            rgba: img.into_raw(),
-            width: w,
-            height: h,
-        }
-    });
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(egui::vec2(400.0, 560.0))
-            .with_icon(icon.unwrap_or_default()),
+        viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
         ..Default::default()
     };
-    eframe::run_native(
-        "Simplified 3D",
-        opts,
-        Box::new(|_| Ok(Box::new(app))),
-    )
-    .ok();
-
-    hilo_3d.join().ok();
+    eframe::run_native("Simplified 3D", opts, Box::new(|_| Ok(Box::new(app)))).ok();
 }
 
 // ============================================================
@@ -1687,10 +1708,12 @@ impl eframe::App for UiApp {
                 && !st.dirty
                 && now - self.autosave_start >= 1.5
                 && let Some(path) = st.project_path.clone()
-                && let Ok(_msg) = exportar_glb(&st, &path)
             {
-                self.autosave_pend = false;
-                st.mensaje = "Autoguardado".to_string();
+                hacer_visible_todo(&mut st);
+                if exportar_glb(&st, &path).is_ok() {
+                    self.autosave_pend = false;
+                    st.mensaje = "Autoguardado".to_string();
+                }
             }
         }
 
@@ -2762,9 +2785,9 @@ impl UiApp {
                     } else {
                         state.project_name.trim().to_string()
                     };
-                    let path = desktop_dir()
-                        .join("modelador_proyectos")
+                    let path = proyectos_dir()
                         .join(format!("{}.glb", sanitize_filename(&nombre)));
+                    hacer_visible_todo(state);
                     match exportar_glb(state, &path) {
                         Ok(msg) => state.mensaje = msg,
                         Err(e) => state.mensaje = format!("Error: {}", e),
@@ -2773,8 +2796,9 @@ impl UiApp {
                     self.proyectos = listar_proyectos();
                 }
                 if ui.button(self.tx().guardar_cambios).clicked() {
-                    if let Some(ref path) = state.project_path {
-                        match exportar_glb(state, path) {
+                    if let Some(path) = state.project_path.clone() {
+                        hacer_visible_todo(state);
+                        match exportar_glb(state, &path) {
                             Ok(msg) => state.mensaje = msg,
                             Err(e) => state.mensaje = format!("Error: {}", e),
                         }
@@ -2811,8 +2835,7 @@ impl UiApp {
                     .show(ui, |ui| {
                         for nombre in &proyectos {
                             if ui.selectable_label(false, nombre).clicked() {
-                                let path = desktop_dir()
-                                    .join("modelador_proyectos")
+                                let path = proyectos_dir()
                                     .join(format!("{}.glb", nombre));
                                 match importar_glb(&path) {
                                     Ok(data) => {
@@ -3294,6 +3317,68 @@ mod tests {
         assert_eq!(data.formas[5].plano_ancho, 3.0);
         assert_eq!(data.formas[5].plano_alto, 1.5);
         assert_eq!(data.tex_size, 8);
+    }
+
+    /// Devuelve el JSON del GLB (el primer chunk del archivo).
+    fn json_de_glb(path: &Path) -> serde_json::Value {
+        let bytes = std::fs::read(path).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+    }
+
+    #[test]
+    fn exportar_grupos_como_jerarquia() {
+        let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
+        let colores: [[u8; 4]; 6] = [[128, 128, 128, 255]; 6];
+        let mut state = SharedState::new(&colores, 8, paleta);
+        state.formas.push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
+
+        let g = state.crear_grupo();
+        state.grupos[g].nombre = "G".into();
+        state.grupos[g].posicion = [1.0, 2.0, 3.0];
+        state.grupos[g].escala = [2.0, 2.0, 2.0];
+        state.asignar_grupo(1, Some(g));
+
+        let dir = std::env::temp_dir().join("simplified3d_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grupos.glb");
+        exportar_glb(&state, &path).expect("exportar_glb");
+
+        let root = json_de_glb(&path);
+        let escena: Vec<u64> = root["scenes"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        // La forma suelta (0) y el grupo (2) cuelgan de la raíz; la forma 1
+        // ya no, porque está dentro del grupo.
+        assert_eq!(escena, vec![0, 2]);
+
+        let grupo = &root["nodes"][2];
+        assert_eq!(grupo["name"], "G");
+        assert_eq!(grupo["translation"], serde_json::json!([1.0, 2.0, 3.0]));
+        assert_eq!(grupo["scale"], serde_json::json!([2.0, 2.0, 2.0]));
+        assert_eq!(grupo["children"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn proyecto_se_abre_todo_visible() {
+        let paleta: [[u8; 4]; 8] = [[0, 0, 0, 255]; 8];
+        let colores: [[u8; 4]; 6] = [[128, 128, 128, 255]; 6];
+        let mut state = SharedState::new(&colores, 8, paleta);
+        state.formas[0].oculta = true;
+
+        let dir = std::env::temp_dir().join("simplified3d_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ocultas.glb");
+        exportar_glb(&state, &path).expect("exportar_glb");
+
+        let data = importar_glb(&path).expect("importar_glb");
+        assert!(data.formas[0].oculta, "el archivo conserva el dato");
+
+        aplicar_proyecto(&mut state, data, "x".into(), path);
+        assert!(!state.formas[0].oculta, "al abrir todo debe verse");
     }
 
     #[test]
