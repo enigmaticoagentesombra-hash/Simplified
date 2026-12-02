@@ -5,23 +5,22 @@
 //! - `simplified-geometry`: generadores de mallas por procedimiento.
 //! - `simplified-io`: leer y escribir proyectos `.glb`.
 //! - `simplified-materials`: shader PBR del visor.
+//! - `simplified-render`: texturas, mallas, grupos y cielo del visor.
 //!
 //! Para orientarse, el orden es:
 //!
 //! 1. **Estado compartido**: `SharedState` (estado de la app) y guardado.
 //! 2. **Interfaz**: `UiApp` (eframe/egui) y traducciones.
-//! 3. **Visor 3D**: `usar_kiss3d`.
+//! 3. **Visor 3D**: `usar_kiss3d` (ventana, cámara y teclado; el dibujo está
+//!    en `simplified-render`).
 //! 4. **Tests**.
 //!
 //! Hilos: la interfaz corre en el hilo principal y el visor 3D en otro;
 //! ambos comparten el estado con `Arc<Mutex<SharedState>>`.
 
-use simplified_core::{
-    FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma, redimensionar_pixeles,
-};
-use simplified_geometry::{MallaDatos, malla_esfera};
+use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, redimensionar_pixeles};
 use simplified_io::{ProjectData, exportar_glb, importar_glb, sanitize_filename};
-use simplified_materials::material_pbr;
+use simplified_render::{ShapeGroup, agregar_cielo, crear_textura, rebuild_shapes, subir_textura};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -1730,18 +1729,12 @@ impl UiApp {
 // 3D (kiss3d)
 // ============================================================
 fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
-    use image::RgbaImage;
     use kiss3d::camera::ArcBall;
-    use kiss3d::context::Context;
     use kiss3d::event::{Action, Key};
     use kiss3d::light::Light;
     use kiss3d::nalgebra as na;
-    use kiss3d::resource::vertex_index::VertexIndex;
-    use kiss3d::resource::{Mesh, TextureManager};
     use kiss3d::scene::SceneNode;
     use kiss3d::window::Window;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     let mut window = Window::new("Simplified 3D");
     window.set_light(Light::StickToCamera);
@@ -1752,244 +1745,14 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
 
     let mut root = window.add_group();
 
-    // Sky dome background
-    {
-        let mut sky_group = root.add_group();
-        let sky_tex_size = 64usize;
-        let mut grad = vec![0u8; sky_tex_size * sky_tex_size * 4];
-        for y in 0..sky_tex_size {
-            let t = y as f32 / (sky_tex_size - 1) as f32;
-            let (r, g, b) = if t < 0.5 {
-                let u = t * 2.0;
-                (30.0 + 130.0 * u, 80.0 + 130.0 * u, 180.0 + 75.0 * u)
-            } else {
-                let u = (t - 0.5) * 2.0;
-                (
-                    160.0 * (1.0 - u) + 80.0 * u,
-                    210.0 * (1.0 - u) + 140.0 * u,
-                    255.0 * (1.0 - u) + 180.0 * u,
-                )
-            };
-            let (r, g, b) = (r as u8, g as u8, b as u8);
-            for x in 0..sky_tex_size {
-                let i = (y * sky_tex_size + x) * 4;
-                grad[i] = r;
-                grad[i + 1] = g;
-                grad[i + 2] = b;
-                grad[i + 3] = 255;
-            }
-        }
-        let mut sky_datos = malla_esfera(50.0, 32);
-        for n in sky_datos.normals.iter_mut() {
-            n[0] = -n[0];
-            n[1] = -n[1];
-            n[2] = -n[2];
-        }
-        let sky_mesh = mesh_desde_datos(&sky_datos);
-        let mut sky_node = sky_group.add_mesh(sky_mesh, na::Vector3::new(1.0, 1.0, 1.0));
-        let sky_tex = crear_textura(&grad, sky_tex_size);
-        sky_node.set_texture(sky_tex);
-        sky_node.enable_backface_culling(false);
-    }
-
-    struct ShapeGroup {
-        group: SceneNode,
-        nodes: Vec<SceneNode>,
-        textures: Vec<Rc<kiss3d::context::Texture>>,
-    }
+    agregar_cielo(&mut root);
 
     let mut shape_groups: Vec<ShapeGroup> = vec![];
     let mut grupo_nodes: Vec<SceneNode> = vec![];
-    fn tex_id() -> String {
-        static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        format!("t_{}", C.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-    }
-
-    fn crear_textura(pixeles: &[u8], tex_size: usize) -> Rc<kiss3d::context::Texture> {
-        let mut img =
-            RgbaImage::from_raw(tex_size as u32, tex_size as u32, pixeles.to_vec()).unwrap();
-        image::imageops::flip_vertical_in_place(&mut img);
-        let dyn_img = image::DynamicImage::ImageRgba8(img);
-        let tex = TextureManager::get_global_manager(|tm| tm.add_image(dyn_img.clone(), &tex_id()));
-        let ctxt = Context::get();
-        ctxt.bind_texture(Context::TEXTURE_2D, Some(&tex));
-        ctxt.tex_parameteri(
-            Context::TEXTURE_2D,
-            Context::TEXTURE_MAG_FILTER,
-            Context::NEAREST as i32,
-        );
-        ctxt.tex_parameteri(
-            Context::TEXTURE_2D,
-            Context::TEXTURE_MIN_FILTER,
-            Context::NEAREST as i32,
-        );
-        tex
-    }
-
-    fn subir_textura(tex: &kiss3d::context::Texture, pixeles: &[u8], tex_size: usize) {
-        let mut img =
-            RgbaImage::from_raw(tex_size as u32, tex_size as u32, pixeles.to_vec()).unwrap();
-        image::imageops::flip_vertical_in_place(&mut img);
-        let ctxt = Context::get();
-        ctxt.bind_texture(Context::TEXTURE_2D, Some(tex));
-        ctxt.tex_sub_image2d(
-            Context::TEXTURE_2D,
-            0,
-            0,
-            0,
-            tex_size as i32,
-            tex_size as i32,
-            Context::RGBA,
-            Some(img.as_raw()),
-        );
-    }
-
-    fn mesh_desde_datos(m: &MallaDatos) -> Rc<RefCell<Mesh>> {
-        let vertices: Vec<na::Point3<f32>> = m
-            .pos
-            .iter()
-            .map(|p| na::Point3::new(p[0], p[1], p[2]))
-            .collect();
-        let normals: Vec<na::Vector3<f32>> = m
-            .normals
-            .iter()
-            .map(|n| na::Vector3::new(n[0], n[1], n[2]))
-            .collect();
-        let uvs: Vec<na::Point2<f32>> = m.uvs.iter().map(|u| na::Point2::new(u[0], u[1])).collect();
-        let indices: Vec<na::Point3<VertexIndex>> = m
-            .indices
-            .chunks_exact(3)
-            .map(|t| {
-                na::Point3::new(
-                    t[0] as VertexIndex,
-                    t[1] as VertexIndex,
-                    t[2] as VertexIndex,
-                )
-            })
-            .collect();
-        let mesh = Mesh::new(vertices, indices, Some(normals), Some(uvs), false);
-        Rc::new(RefCell::new(mesh))
-    }
-
-    fn crear_mesh_cara(verts: &[[f32; 3]], face: &[usize]) -> Rc<RefCell<Mesh>> {
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        let mut uvs = Vec::new();
-        match face.len() {
-            3 => {
-                for &idx in face {
-                    let v = verts[idx];
-                    vertices.push(na::Point3::new(v[0], v[1], v[2]));
-                }
-                uvs.push(na::Point2::new(0.0, 0.0));
-                uvs.push(na::Point2::new(1.0, 0.0));
-                uvs.push(na::Point2::new(0.5, 1.0));
-                indices.push(na::Point3::new(0u32 as VertexIndex, 1, 2));
-            }
-            4 => {
-                for &idx in face {
-                    let v = verts[idx];
-                    vertices.push(na::Point3::new(v[0], v[1], v[2]));
-                }
-                uvs.push(na::Point2::new(0.0, 0.0));
-                uvs.push(na::Point2::new(1.0, 0.0));
-                uvs.push(na::Point2::new(1.0, 1.0));
-                uvs.push(na::Point2::new(0.0, 1.0));
-                indices.push(na::Point3::new(0u32 as VertexIndex, 1, 2));
-                indices.push(na::Point3::new(0u32 as VertexIndex, 2, 3));
-            }
-            _ => {}
-        }
-        let mesh = Mesh::new(vertices, indices, None, Some(uvs), false);
-        Rc::new(RefCell::new(mesh))
-    }
-
-    fn rebuild_shapes(
-        state: &SharedState,
-        root: &mut SceneNode,
-    ) -> (Vec<ShapeGroup>, Vec<SceneNode>) {
-        let mut grupo_nodes = Vec::new();
-        for g in &state.grupos {
-            let mut n = root.add_group();
-            n.set_local_translation(na::Translation3::new(
-                g.posicion[0],
-                g.posicion[1],
-                g.posicion[2],
-            ));
-            n.set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                g.rotacion[0],
-                g.rotacion[1],
-                g.rotacion[2],
-            ));
-            n.set_local_scale(g.escala[0], g.escala[1], g.escala[2]);
-            grupo_nodes.push(n);
-        }
-
-        let mut groups = Vec::new();
-        for forma in &state.formas {
-            let mat = material_pbr(forma.material, forma.transparencia)
-                .expect("no se pudo crear material PBR");
-            let parent = match forma.grupo {
-                Some(gf) if gf < grupo_nodes.len() => &mut grupo_nodes[gf],
-                _ => root,
-            };
-            let mut group = parent.add_group();
-            group.set_local_translation(na::Translation3::new(
-                forma.posicion[0],
-                forma.posicion[1],
-                forma.posicion[2],
-            ));
-            group.set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                forma.rotacion[0],
-                forma.rotacion[1],
-                forma.rotacion[2],
-            ));
-            let mut nodes = Vec::new();
-            let mut textures = Vec::new();
-            match forma.tipo {
-                FormaTipo::Cubo | FormaTipo::Cuboide | FormaTipo::PirCuadrada => {
-                    for (_i, face) in forma.shape_faces.iter().enumerate() {
-                        let mesh = crear_mesh_cara(&forma.shape_vertices, face);
-                        let mut node = group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
-                        let tex = crear_textura(&forma.pixeles[_i], state.tex_size);
-                        node.set_texture(tex.clone());
-                        node.set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                        node.set_material(mat.clone());
-                        nodes.push(node);
-                        textures.push(tex);
-                    }
-                }
-                _ => {
-                    if let Some(mallas) = mallas_forma(forma) {
-                        for (i, malla) in mallas.iter().enumerate() {
-                            let mesh = mesh_desde_datos(malla);
-                            let mut node = group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
-                            if forma.tipo == FormaTipo::Plano {
-                                node.enable_backface_culling(false);
-                            }
-                            let tex = crear_textura(
-                                &forma.pixeles[i.min(forma.pixeles.len() - 1)],
-                                state.tex_size,
-                            );
-                            node.set_texture(tex.clone());
-                            node.set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                            node.set_material(mat.clone());
-                            nodes.push(node);
-                            textures.push(tex);
-                        }
-                    }
-                }
-            }
-            groups.push(ShapeGroup {
-                group,
-                nodes,
-                textures,
-            });
-        }
-        (groups, grupo_nodes)
-    }
-
-    let (sg0, gn0) = rebuild_shapes(&state.lock().unwrap(), &mut root);
+    let (sg0, gn0) = {
+        let st = state.lock().unwrap();
+        rebuild_shapes(&st.formas, &st.grupos, st.tex_size, &mut root)
+    };
     shape_groups = sg0;
     grupo_nodes = gn0;
 
@@ -2009,7 +1772,8 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
             for mut gn in grupo_nodes.drain(..) {
                 gn.unlink();
             }
-            let (sg, gn) = rebuild_shapes(&state_, &mut root);
+            let (sg, gn) =
+                rebuild_shapes(&state_.formas, &state_.grupos, state_.tex_size, &mut root);
             shape_groups = sg;
             grupo_nodes = gn;
             state_.shape_dirty = false;

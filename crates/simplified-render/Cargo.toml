@@ -1,0 +1,11 @@
+[package]
+name = "simplified-render"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+simplified-core = { path = "../simplified-core" }
+simplified-geometry = { path = "../simplified-geometry" }
+simplified-materials = { path = "../simplified-materials" }
+kiss3d = "0.36"
+image = "0.24"

@@ -6,5 +6,6 @@ members = [
     "crates/simplified-core",
     "crates/simplified-io",
     "crates/simplified-materials",
+    "crates/simplified-render",
 ]
 default-members = ["apps/simplified-modeler"]

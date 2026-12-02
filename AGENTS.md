@@ -5,7 +5,7 @@ App en Rust para modelar y pintar assets 3D simples.
 ## Estructura del repositorio (workspace)
 Un solo repositorio con un **workspace de Cargo** y dos tipos de piezas:
 - **`apps/`**: programas que se ejecutan (tienen `main()`).
-- **`crates/`**: bibliotecas reutilizables (`simplified-core`, `simplified-geometry`, `simplified-io`, `simplified-materials`; `simplified-animation` llegará en la fase 6).
+- **`crates/`**: bibliotecas reutilizables (`simplified-core`, `simplified-geometry`, `simplified-io`, `simplified-materials`, `simplified-render`; `simplified-animation` llegará en la fase 6).
 
 ```
 Simplified/
@@ -22,7 +22,8 @@ Simplified/
     ├── simplified-core/            ← formas, grupos y materiales (datos)
     ├── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
     ├── simplified-io/              ← leer/escribir proyectos .glb
-    └── simplified-materials/       ← shader PBR del visor (kiss3d)
+    ├── simplified-materials/       ← shader PBR del visor (kiss3d)
+    └── simplified-render/          ← texturas, mallas, grupos y cielo del visor
 ```
 
 Reglas del workspace:
@@ -113,20 +114,20 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - `MaterialTipo` enum: Plastico, Metal, Mate, Espejo (campo `material` en `FormaData`; por defecto `Plastico`)
 - Selector en la pestaña Forma (selectable_labels); al cambiar se setea `shape_dirty` para reconstruir (re-asigna material)
 - Reflectividad por material en el GLB: `MaterialTipo::factor_pgr() -> (metallic, roughness)`: plástico (0.0,0.7), metal (1.0,0.4), mate (0.0,1.0), espejo (1.0,0.05) → escrito en `pbrMetallicRoughness`
-- Viewport: la función `material_pbr(tipo, transparencia)` está en el crate `simplified-materials`; crea un `Matpbr` (implementa `kiss3d::resource::Material`), una copia del render de `ObjectMaterial` pero con un fragment shader custom. Cada node recibe su material vía `node.set_material(mat.clone())` en `rebuild_shapes()`
+- Viewport: la función `material_pbr(tipo, transparencia)` está en el crate `simplified-materials`; crea un `Matpbr` (implementa `kiss3d::resource::Material`), una copia del render de `ObjectMaterial` pero con un fragment shader custom. Cada node recibe su material vía `node.set_material(mat.clone())` en `simplified_render::rebuild_shapes()`
 - El shader custom (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC` embebidos como string const) añade 3 uniforms: `u_spec` (cobertura especular), `u_shine` (brillo/exponente) y `u_mirror` (fuerza de un reflejo "falso de cielo" vía fresnel ~pow(1-ndv,3) muestreando un gradiente de cielo en `normal.y`). La textura se modula y se mezcla con ese cielo
 - Parámetros por material: plástico (0.35, 24, 0.08), metal (0.42, 90, 0.5), mate (0.04, 2, 0.0), espejo (0.35, 300, 0.85). Orden de reflectividad: mate < plástico < metal < espejo (espejo con el fresnel más fuerte y brillo más agudo)
 - El material custom reusa los `verify!`/`ignore!` de kiss3d (`#[macro_export]`) y los mismos atributos instanced (inst_tra/inst_color/inst_def_*) que `ObjectMaterial`; dibuja superficie y líneas (bordes de selección)
-- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). El shader tiene uniform `u_alpha`; si alpha<0.999 se activa blending (`enable(BLEND)` + `blend_func_separate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA,...)`) solo durante la superficie y se apaga (con `u_alpha=1`) al pintar las líneas, para que los bordes de forma/quidades se vean nítidos. `material_pbr(tipo, transparencia)` y la llamada en `rebuild_shapes` pasan `forma.transparencia`; el valor en pantalla se clampa a `alpha>=0.15` para no perder la forma
+- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). El shader tiene uniform `u_alpha`; si alpha<0.999 se activa blending (`enable(BLEND)` + `blend_func_separate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA,...)`) solo durante la superficie y se apaga (con `u_alpha=1`) al pintar las líneas, para que los bordes de forma/quidades se vean nítidos. `material_pbr(tipo, transparencia)` y la llamada en `rebuild_shapes` (crate `simplified-render`) pasan `forma.transparencia`; el valor en pantalla se clampa a `alpha>=0.15` para no perder la forma
 - Export GLB: si `transparencia>0` se añade `baseColorFactor:[1,1,1,1-transp]` y `alphaMode:"BLEND"` al material
 
 ## Arquitectura
 - `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano
 - `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`), vértices/derivados, pixeles por cara, cara_sel, `material`
 - `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, y `shape_dirty: bool`, `grupos: Vec<GrupoData>`
-- Grupos: `FormaData.grupo: Option<usize>`; en el grafo de escena cada grupo es un nodo (root→grupo→forma). `rebuild_shapes` devuelve `(Vec<ShapeGroup>, Vec<SceneNode>)` (formas + nodos de grupo). Por frame se actualizan los transforms de las formas y de los grupos (posición/rotación/escala) desde el estado
+- Grupos: `FormaData.grupo: Option<usize>`; en el grafo de escena cada grupo es un nodo (root→grupo→forma). `simplified_render::rebuild_shapes(formas, grupos, tex_size, root)` devuelve `(Vec<ShapeGroup>, Vec<SceneNode>)` (formas + nodos de grupo); recibe los datos, no `SharedState`. Por frame se actualizan los transforms de las formas y de los grupos (posición/rotación/escala) desde el estado
 - `Arc<Mutex<>>` compartido entre hilos
-- Hilo secundario: kiss3d (render 3D con SceneNode dinámicos, función `rebuild_shapes()`)
+- Hilo secundario: kiss3d (ventana, cámara, teclado); la escena se construye con `simplified_render::rebuild_shapes()`
 - Hilo principal: eframe (UI de pintura)
 - Las texturas 3D se voltean verticalmente al subirse a GPU (`flip_vertical_in_place`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
@@ -134,15 +135,15 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
 - Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
-- La sky dome usa `malla_esfera(50,32)` con normales negadas (hacia adentro) para verse iluminada desde dentro
-- `Mesh::new` de kiss3d recibe normales como `na::Vector3<f32>`; `mesh_desde_datos` construye el mesh (también usado por la sky dome)
+- La sky dome vive en `simplified_render::agregar_cielo()`: `malla_esfera(50,32)` con normales negadas (hacia adentro) para verse iluminada desde dentro
+- `Mesh::new` de kiss3d recibe normales como `na::Vector3<f32>`; `simplified_render::mesh_desde_datos` construye el mesh (también usado por la sky dome)
 - Texturas embebidas como PNG en el chunk BIN; las imágenes NO se voltean (convención glTF: v=0 arriba)
 - El estado editable completo (`ProjectData` con `formas`/pixeles) viaja en `extras` del GLB para poder reabrir y editar
 - Formato GLB v2: header 12B + chunk JSON (padding espacios) + chunk BIN (padding ceros); índices u32, componentes f32; el length total del header debe ser `as u32`
 - Test `roundtrip_glb` (en `simplified-io`) verifica exportar→importar y validez del header; `mallas_validas` (en `simplified-core`) verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` (en `simplified-io`) comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` (en la app) que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` (en `simplified-core`) que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
-kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (kiss3d)
+kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (kiss3d), `simplified-render` (kiss3d + image). La app ya no depende directamente de geometry/materials/image/serde_json: solo de core, io, render, kiss3d, egui y eframe
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
@@ -199,3 +200,14 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - `main.rs` baja de ~3.090 a **~2.175 líneas**. Código de bibliotecas: core 455, geometry 392, io 648, materials 335.
 - Mapa de dependencias final de esta fase:
   `app → core → geometry`; `app → io → core`; `app → materials → core`; la app también usa `geometry` (`MallaDatos`, `malla_esfera`).
+
+## Fase 4b completada: simplified-render
+- **`crates/simplified-render`**: el dibujo de la escena sobre kiss3d. Contiene `crear_textura` y `subir_textura` (subida de píxeles a la GPU con filtrado `NEAREST`), `mesh_desde_datos` y `crear_mesh_cara` (conversión de `MallaDatos`/caras al `Mesh` de kiss3d), `ShapeGroup` (nodo + nodos hijos + texturas), `rebuild_shapes` y `agregar_cielo` (cúpula de fondo).
+- **Cambio de firma**: `rebuild_shapes(formas: &[FormaData], grupos: &[GrupoData], tex_size: usize, root: &mut SceneNode)` ya no recibe `SharedState` (mismo criterio que `exportar_glb` en la fase 4). La app le pasa los datos y sigue siendo dueña de los flags `shape_dirty`/`res_dirty`/`dirty`.
+- Depende de `kiss3d`, `image`, `simplified-core`, `simplified-geometry` y `simplified-materials`; no conoce la interfaz ni el `.glb`.
+- Se quedan en la app: `usar_kiss3d` (ventana, cámara `ArcBall`, atajos de teclado, bucle de render), la sincronización por frame de transforms/visibilidad/bordes de selección, y los bucles que responden a `res_dirty` y `dirty` (recrear y subir texturas), porque dependen de los flags de la app.
+- Movido sin reescribir: cuerpos de `crear_textura`, `subir_textura`, `mesh_desde_datos`, `crear_mesh_cara`, `rebuild_shapes` y el bloque del cielo son idénticos a los anteriores (comprobado ignorando `pub`, imports y `state`→parámetros).
+- Tests nuevos del crate (3, no necesitan OpenGL porque crear un `Mesh` solo reserva datos en RAM): `cara_triangular_tiene_tres_vertices`, `cara_cuadrada_tiene_cuatro_vertices` y `mesh_desde_datos_conserva_los_vertices`.
+- Verificación desde la raíz: build OK, clippy --workspace 0 avisos, **18 tests** en verde (5 core + 4 geometry + 5 io + 3 render + 1 app).
+- `main.rs` baja de ~2.175 a **~1.939 líneas**. Código de bibliotecas: core 455, geometry 392, io 648, materials 335, render 323.
+- Mapa de dependencias final: `app → {core, io, render}`; `io → core`; `render → {core, geometry, materials}`; `materials → core`; `core → geometry`. El animador podrá dibujar su escena con `simplified-render` y poner sus propios controles encima.
