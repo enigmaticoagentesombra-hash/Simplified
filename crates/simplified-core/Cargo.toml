@@ -1,0 +1,8 @@
+[package]
+name = "simplified-core"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+simplified-geometry = { path = "../simplified-geometry" }
+serde = { version = "1", features = ["derive"] }

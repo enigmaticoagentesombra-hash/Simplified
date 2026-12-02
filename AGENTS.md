@@ -5,7 +5,7 @@ App en Rust para modelar y pintar assets 3D simples.
 ## Estructura del repositorio (workspace)
 Un solo repositorio con un **workspace de Cargo** y dos tipos de piezas:
 - **`apps/`**: programas que se ejecutan (tienen `main()`).
-- **`crates/`**: bibliotecas reutilizables (por ahora `simplified-geometry`; el resto nacerá en las fases 3-4).
+- **`crates/`**: bibliotecas reutilizables (por ahora `simplified-core` y `simplified-geometry`; el resto nacerá en la fase 4).
 
 ```
 Simplified/
@@ -19,6 +19,7 @@ Simplified/
 │       ├── Cargo.toml
 │       └── src/main.rs
 └── crates/
+    ├── simplified-core/            ← formas, grupos y materiales (datos)
     └── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
 ```
 
@@ -118,8 +119,8 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Export GLB: si `transparencia>0` se añade `baseColorFactor:[1,1,1,1-transp]` y `alphaMode:"BLEND"` al material
 
 ## Arquitectura
-- `FormaTipo` enum: Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano
-- `FormaData` struct: nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`), vértices/derivados, pixeles por cara, cara_sel, `material`
+- `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano
+- `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`), vértices/derivados, pixeles por cara, cara_sel, `material`
 - `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, y `shape_dirty: bool`, `grupos: Vec<GrupoData>`
 - Grupos: `FormaData.grupo: Option<usize>`; en el grafo de escena cada grupo es un nodo (root→grupo→forma). `rebuild_shapes` devuelve `(Vec<ShapeGroup>, Vec<SceneNode>)` (formas + nodos de grupo). Por frame se actualizan los transforms de las formas y de los grupos (posición/rotación/escala) desde el estado
 - `Arc<Mutex<>>` compartido entre hilos
@@ -129,7 +130,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Al cambiar resolución se redimensionan los píxeles
 - Exportación GLB: cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
 - Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
-- Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` siguen en la app porque dependen de `FormaTipo`/`FormaData` (pasarán a `simplified-core` en la fase 3); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
+- Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
 - La sky dome usa `malla_esfera(50,32)` con normales negadas (hacia adentro) para verse iluminada desde dentro
 - `Mesh::new` de kiss3d recibe normales como `na::Vector3<f32>`; `mesh_desde_datos` construye el mesh (también usado por la sky dome)
@@ -139,7 +140,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Test `roundtrip_glb` verifica exportar→importar y validez del header; `mallas_validas` verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
-kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; `simplified-geometry` (path, sin dependencias externas)
+kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; `simplified-core` (path, datos + serde), `simplified-geometry` (path, sin dependencias externas)
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
@@ -174,6 +175,16 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Movidos tal cual desde `main.rs`: `MallaDatos` (campos `pub`), `push_cuad` (privado), `malla_esfera`, `mallas_cilindro`, `mallas_cono`, `malla_capsula`, `malla_plano`.
 - La app los importa con `use simplified_geometry::{...}` y añade la dependencia por ruta en `apps/simplified-modeler/Cargo.toml`.
 - Se quedan en la app (dependen de tipos del proyecto): `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma`, `mallas_forma`. Irán a `simplified-core` en la fase 3.
+
+## Fase 3 completada: simplified-core
+- Nuevo crate `crates/simplified-core` (lib) con el **modelo de datos** y las operaciones puras. Depende de `simplified-geometry` y de `serde` (derive); no depende de egui, eframe ni kiss3d.
+- Movidos tal cual desde `main.rs` (comprobado que los cuerpos son idénticos, ignorando `pub` y formato): `FormaTipo`, `GrupoData`, `MaterialTipo` (+ `factor_pgr`), `FormaData` (+ `new`/`actualizar_vertices`), `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma`, `mallas_forma`, `redimensionar_pixeles`.
+- Todos los campos de `FormaData`/`GrupoData` y las funciones son `pub`; `GrupoData` implementa `Default` y `new()` delega en él (sugerencia de clippy).
+- La app importa con `use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma, redimensionar_pixeles}`; de geometría solo necesita `MallaDatos` y `malla_esfera` (sky dome).
+- `SharedState` se queda en la app: es estado de la interfaz (dirty, mensaje, paleta, proyecto abierto), no modelo de datos.
+- Tests movidos al crate: `redimensionar_escala_proporcional` y `mallas_validas`; nuevos: `crear_pixeles_rellena_todo`, `el_cubo_tiene_seis_caras_y_ocho_vertices`, `cambiar_la_escala_regenera_el_cubo`.
+- Verificación desde la raíz: build OK, clippy --workspace 0 avisos, 13 tests en verde (5 core + 4 geometry + 4 app).
+- `main.rs` baja de ~3.487 a ~3.090 líneas; `simplified-core` son 455 líneas documentadas y probadas.
 - Tests nuevos del crate (4): `todas_las_mallas_son_validas` (índices en rango, normales unitarias, UVs en [0,1], sin triángulos degenerados, para seg = 3/4/8/24/64), `numero_de_caras_por_tipo` (6 cilindro / 5 cono), `la_esfera_respeta_el_radio`, `el_plano_va_de_menos_a_mas`.
 - Verificación desde la raíz: `cargo build`, `cargo clippy --workspace --all-targets` (0 avisos) y `cargo test --workspace` (10 tests: 4 del crate + 6 de la app).
 - `main.rs` baja de 3.767 a ~3.490 líneas; la geometría reutilizable ya vive en 392 líneas con documentación y tests propios (`cargo test -p simplified-geometry`).

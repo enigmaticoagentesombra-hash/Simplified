@@ -1,4 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["apps/simplified-modeler", "crates/simplified-geometry"]
+members = [
+    "apps/simplified-modeler",
+    "crates/simplified-geometry",
+    "crates/simplified-core",
+]
 default-members = ["apps/simplified-modeler"]

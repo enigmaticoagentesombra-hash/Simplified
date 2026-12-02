@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 simplified-geometry = { path = "../../crates/simplified-geometry" }
+simplified-core = { path = "../../crates/simplified-core" }
 kiss3d = "0.36"
 image = "0.24"
 egui = "0.28"
