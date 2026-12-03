@@ -92,12 +92,13 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Scroll vertical en todas las pestañas
 
 ## UI - Pestaña Proyecto
-- Guardar y cargar proyectos como un solo `.glb` en `simplified_proyectos/<nombre>.glb`, en la **raíz del repositorio** (un nivel por encima de `apps/simplified-modeler`)
-- Nombre de proyecto editable (se sanitiza para el nombre de archivo)
-- "Guardar cambios" sobrescribe el mismo `.glb`
-- Ocultar es temporal: al guardar (manual o autosave) y al abrir un proyecto se llama a `hacer_visible_todo`, así que `oculta` nunca se persiste
-- Autosave: si hay un proyecto ya guardado (`project_path`), EL autoguardado está activo (`autosave_activo`, por defecto desactivado, con toggle ON/OFF en la pestaña Proyecto) y `state.dirty` hace un cambio, se exporta automáticamente tras un debounce de 1.5s (se detecta el flanco de `dirty` con `prev_dirty`; campos `autosave_pend`/`autosave_start`/`prev_dirty` en `UiApp`)
-- Lista de proyectos guardados (solo archivos `.glb`)
+- **Guardar** abre un diálogo de archivos propio (egui) para elegir carpeta y nombre; por defecto empieza en la carpeta del proyecto actual o en `simplified_proyectos/`. Solo muestra carpetas y archivos `.glb`; si el archivo ya existe pide confirmación antes de reemplazarlo. Escribe un solo `.glb` con mallas, texturas embebidas y el estado del editor en `extras`.
+- **Cargar** abre el mismo diálogo en modo abrir (también se puede hacer doble clic en un `.glb`).
+- El campo de nombre del proyecto se usa como nombre inicial del diálogo; al guardar se actualiza con el nombre real del archivo.
+- "Guardar cambios" sobrescribe el mismo `.glb` sin preguntar.
+- Ocultar es temporal: el archivo se guarda con todas las formas visibles mediante `proyecto_para_guardar` (la copia, no el estado vivo) y al abrir se llama a `hacer_visible_todo`, así que `oculta` nunca se persiste.
+- Autosave: si hay un proyecto ya guardado (`project_path`), EL autoguardado está activo (`autosave_activo`, por defecto desactivado, con toggle ON/OFF en la pestaña Proyecto) y `state.dirty` hace un cambio, se exporta automáticamente tras un debounce de 1.5s (se detecta el flanco de `dirty` con `prev_dirty`; campos `autosave_pend`/`autosave_start`/`prev_dirty` en `UiApp`). Abrir un proyecto no marca `dirty`, así que no se reescribe solo.
+- Lista de proyectos guardados de `simplified_proyectos/` (solo archivos `.glb`), como atajo además del diálogo.
 - Los proyectos antiguos (carpeta JSON+PNG+OBJ+MTL) ya no se listan ni se cargan
 
 ## Atajos
@@ -250,3 +251,13 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - **Abrir no guarda**: `aplicar_proyecto` ya no marca `dirty = true`. Antes, abrir un proyecto armaba el autoguardado y lo reescribía a los 1,5 s sin que el usuario tocara nada; ahora la escena se reconstruye con `shape_dirty`/`res_dirty` y el autoguardado solo se arma con una edición real.
 - **Verificado con los archivos reales** (solo lectura): `mi_proyecto.glb` (v0, 1 cubo, sin `material`/`segmentos`/`grupos`) se abre y se vuelve a guardar correctamente; `prueba.glb` (v0 con todos los campos) también, conservando 2 formas y 1 grupo. Ninguno se modificó.
 - Tests nuevos en `simplified-io`: `migra_un_proyecto_antiguo_sin_perder_datos`, `un_proyecto_actual_no_se_marca_como_migrado`, `rechaza_proyectos_de_una_version_futura` y `la_copia_de_seguridad_se_crea_una_sola_vez`. Total **27 tests** (6 core + 4 geometry + 9 io + 3 render + 5 app), clippy 0 avisos.
+
+## Diálogo de archivos (guardar / abrir)
+- Implementado **dentro de la app con egui**, sin dependencias nuevas ni programas externos. En Linux no hace falta GTK ni `xdg-desktop-portal`, y sigue funcionando con `cargo build --offline`.
+- Estado en `UiApp::dialogo: Option<DialogoArchivo>`. `DialogoArchivo` guarda el modo (`Abrir`/`Guardar`), la carpeta actual, la lista de entradas, el nombre escrito, la selección, si toca confirmar sobrescritura y el último error.
+- `listar_para_dialogo` muestra **carpetas primero** y luego solo archivos `.glb` (sin distinguir mayúsculas), ordenados alfabéticamente; oculta los nombres que empiezan por punto. Se cachea la lista y solo se vuelve a leer al entrar o subir de carpeta (no cada frame).
+- Navegación: botón `..` para subir (deshabilitado en la raíz); clic en una carpeta entra; clic en un `.glb` lo selecciona. En modo abrir, doble clic abre directamente; en modo guardar, rellena el nombre.
+- Guardar: `nombre_archivo_glb` recorta espacios, acepta `.glb` en mayúsculas o minúsculas sin duplicar la extensión, pasa el nombre por `sanitize_filename` (evita `/`, `..` y caracteres raros) y usa `mi_proyecto.glb` si queda vacío. Si el destino existe, el botón pasa a **Reemplazar** y muestra la pregunta; no sobrescribe al primer clic.
+- Al guardar se actualizan `project_path` y `project_name`; al abrir se usa `cargar_proyecto`, el mismo camino que la lista de proyectos (mensaje de migración incluido).
+- El diálogo se dibuja después del panel central con `mostrar_dialogo(ctx)`. Se saca de `self` con `.take()` mientras se dibuja para no pelearse con el préstamo mutable del resto de la app; si la acción falla, se vuelve a guardar y el error se muestra dentro del propio diálogo.
+- Tests nuevos: `el_nombre_de_archivo_siempre_termina_en_glb`, `el_dialogo_lista_carpetas_y_solo_glb` y `el_dialogo_de_archivos_se_dibuja_sin_panicos` (este último dibuja con `egui::Context::default()` sin ventana real). Total **30 tests** (6 core + 4 geometry + 9 io + 3 render + 8 app), clippy 0 avisos.

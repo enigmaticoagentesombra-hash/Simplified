@@ -266,6 +266,29 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     hacer_visible_todo(state);
 }
 
+/// Carga en `state` un proyecto ya leído y devuelve el mensaje para mostrar.
+///
+/// Se usa tanto al elegir un proyecto de la lista como desde el diálogo de
+/// archivos, para que ambos caminos se comporten igual.
+fn cargar_proyecto(state: &mut SharedState, data: ProjectData, path: &Path) -> String {
+    let migrado = data.migrado_desde.is_some();
+    let nombre = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("proyecto")
+        .to_string();
+    let mensaje = if migrado {
+        format!(
+            "Proyecto cargado y migrado: {}. Antes de sobrescribirlo se guardará una copia .bak.",
+            path.display()
+        )
+    } else {
+        format!("Proyecto cargado: {}", path.display())
+    };
+    aplicar_proyecto(state, data, nombre, path.to_path_buf());
+    mensaje
+}
+
 fn listar_proyectos() -> Vec<String> {
     let dir = proyectos_dir();
     if !dir.is_dir() {
@@ -330,6 +353,7 @@ fn main() {
         huella_vista: 0,
         cambio_pendiente: false,
         ultimo_cambio: 0.0,
+        dialogo: None,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
@@ -359,6 +383,140 @@ enum BorradoPendiente {
     Grupo(usize),
 }
 
+/// Modo del diálogo de archivos.
+#[derive(Clone, Copy, PartialEq)]
+enum ModoDialogo {
+    Abrir,
+    Guardar,
+}
+
+/// Lo que el usuario eligió en el diálogo, ya fuera de la ventana.
+enum AccionDialogo {
+    Abrir(PathBuf),
+    Guardar(PathBuf),
+}
+
+/// Una carpeta o un proyecto `.glb` que se puede elegir en el diálogo.
+struct EntradaArchivo {
+    ruta: PathBuf,
+    nombre: String,
+    es_dir: bool,
+}
+
+/// Estado del diálogo de archivos: en qué carpeta está, qué hay dentro y qué
+/// nombre se va a guardar. Se dibuja con egui, sin depender de programas
+/// externos, para que funcione igual en cualquier sistema.
+struct DialogoArchivo {
+    modo: ModoDialogo,
+    dir: PathBuf,
+    entradas: Vec<EntradaArchivo>,
+    nombre: String,
+    seleccion: Option<PathBuf>,
+    confirmar_sobrescritura: bool,
+    error: String,
+}
+
+impl DialogoArchivo {
+    fn nuevo(modo: ModoDialogo, dir: PathBuf, nombre: String) -> Self {
+        let mut dialogo = Self {
+            modo,
+            dir,
+            entradas: Vec::new(),
+            nombre,
+            seleccion: None,
+            confirmar_sobrescritura: false,
+            error: String::new(),
+        };
+        dialogo.recargar();
+        dialogo
+    }
+
+    /// Vuelve a leer la carpeta actual.
+    fn recargar(&mut self) {
+        match listar_para_dialogo(&self.dir) {
+            Ok(entradas) => {
+                self.entradas = entradas;
+                self.error.clear();
+            }
+            Err(e) => {
+                self.entradas.clear();
+                self.error = e;
+            }
+        }
+        self.seleccion = None;
+        self.confirmar_sobrescritura = false;
+    }
+
+    fn entrar(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            self.dir = dir;
+            self.recargar();
+        }
+    }
+}
+
+/// Lista las carpetas y los archivos `.glb` de `dir`.
+///
+/// Las carpetas van primero y todo se ordena alfabéticamente, para que el
+/// diálogo sea predecible. Se ocultan los archivos que empiezan por punto.
+fn listar_para_dialogo(dir: &Path) -> Result<Vec<EntradaArchivo>, String> {
+    let lectura =
+        std::fs::read_dir(dir).map_err(|e| format!("No se pudo abrir {}: {}", dir.display(), e))?;
+    let mut entradas = Vec::new();
+    for item in lectura.flatten() {
+        let nombre = item.file_name().to_string_lossy().into_owned();
+        if nombre.starts_with('.') {
+            continue;
+        }
+        let ruta = item.path();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            entradas.push(EntradaArchivo {
+                ruta,
+                nombre,
+                es_dir: true,
+            });
+        } else if ruta
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
+        {
+            entradas.push(EntradaArchivo {
+                ruta,
+                nombre,
+                es_dir: false,
+            });
+        }
+    }
+    entradas.sort_by(|a, b| {
+        b.es_dir
+            .cmp(&a.es_dir)
+            .then_with(|| a.nombre.to_lowercase().cmp(&b.nombre.to_lowercase()))
+    });
+    Ok(entradas)
+}
+
+/// Convierte lo que escribe el usuario en un nombre de archivo `.glb` seguro.
+///
+/// Si ya termina en `.glb` (en cualquier combinación de mayúsculas) no lo
+/// duplica; si está vacío usa `mi_proyecto`.
+fn nombre_archivo_glb(entrada: &str) -> String {
+    let texto = entrada.trim();
+    let tallo = match texto.rsplit_once('.') {
+        Some((tallo, extension)) if extension.eq_ignore_ascii_case("glb") => tallo,
+        _ => texto,
+    };
+    let tallo = sanitize_filename(tallo);
+    let tallo = if tallo.is_empty() {
+        "mi_proyecto".to_string()
+    } else {
+        tallo
+    };
+    format!("{}.glb", tallo)
+}
+
+#[derive(Clone, Copy)]
 struct Texts {
     lienzo: &'static str,
     forma: &'static str,
@@ -429,6 +587,14 @@ struct Texts {
     seguro_borrar: &'static str,
     borrar: &'static str,
     cancelar: &'static str,
+    abrir: &'static str,
+    abrir_proyecto: &'static str,
+    guardar_proyecto: &'static str,
+    archivo: &'static str,
+    subir: &'static str,
+    carpeta_vacia: &'static str,
+    el_archivo_existe: &'static str,
+    sobrescribir: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -502,6 +668,14 @@ const TEXTS: [Texts; 3] = [
         seguro_borrar: "¿Seguro que quieres borrar «{}»?",
         borrar: "Borrar",
         cancelar: "Cancelar",
+        abrir: "Abrir",
+        abrir_proyecto: "Abrir proyecto",
+        guardar_proyecto: "Guardar proyecto",
+        archivo: "Archivo:",
+        subir: "Subir",
+        carpeta_vacia: "(No hay proyectos .glb en esta carpeta)",
+        el_archivo_existe: "«{}» ya existe. ¿Quieres reemplazarlo?",
+        sobrescribir: "Reemplazar",
     },
     Texts {
         lienzo: "Canvas",
@@ -573,6 +747,14 @@ const TEXTS: [Texts; 3] = [
         seguro_borrar: "Delete «{}»?",
         borrar: "Delete",
         cancelar: "Cancel",
+        abrir: "Open",
+        abrir_proyecto: "Open project",
+        guardar_proyecto: "Save project",
+        archivo: "File:",
+        subir: "Up",
+        carpeta_vacia: "(No .glb projects in this folder)",
+        el_archivo_existe: "«{}» already exists. Replace it?",
+        sobrescribir: "Replace",
     },
     Texts {
         lienzo: "Toile",
@@ -644,6 +826,14 @@ const TEXTS: [Texts; 3] = [
         seguro_borrar: "Supprimer «{}» ?",
         borrar: "Supprimer",
         cancelar: "Annuler",
+        abrir: "Ouvrir",
+        abrir_proyecto: "Ouvrir un projet",
+        guardar_proyecto: "Enregistrer le projet",
+        archivo: "Fichier :",
+        subir: "Monter",
+        carpeta_vacia: "(Aucun projet .glb dans ce dossier)",
+        el_archivo_existe: "«{}» existe déjà. Le remplacer ?",
+        sobrescribir: "Remplacer",
     },
 ];
 struct UiApp {
@@ -673,6 +863,8 @@ struct UiApp {
     /// Hay una acción en curso que todavía no se ha cerrado.
     cambio_pendiente: bool,
     ultimo_cambio: f64,
+    /// Diálogo de archivos abierto (abrir o guardar), si hay alguno.
+    dialogo: Option<DialogoArchivo>,
 }
 
 impl UiApp {
@@ -781,6 +973,201 @@ impl UiApp {
         }
         self.historial_pos += 1;
         self.restaurar(self.historial_pos);
+    }
+
+    /// Abre el diálogo de archivos en la carpeta del proyecto actual (o en la
+    /// carpeta de proyectos si todavía no se ha guardado).
+    fn abrir_dialogo(&mut self, modo: ModoDialogo, state: &SharedState) {
+        let dir = state
+            .project_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(proyectos_dir);
+        self.dialogo = Some(DialogoArchivo::nuevo(modo, dir, state.project_name.clone()));
+    }
+
+    /// Dibuja el diálogo de archivos y ejecuta la acción elegida.
+    fn mostrar_dialogo(&mut self, ctx: &egui::Context) {
+        let Some(mut dialogo) = self.dialogo.take() else {
+            return;
+        };
+        let tx = *self.tx();
+        let titulo = match dialogo.modo {
+            ModoDialogo::Abrir => tx.abrir_proyecto,
+            ModoDialogo::Guardar => tx.guardar_proyecto,
+        };
+
+        let mut abierto = true;
+        let mut cancelado = false;
+        let mut accion: Option<AccionDialogo> = None;
+        let mut entrar: Option<PathBuf> = None;
+
+        egui::Window::new(titulo)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(360.0)
+            .max_width(390.0)
+            .open(&mut abierto)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let puede_subir = dialogo.dir.parent().is_some();
+                    if ui
+                        .add_enabled(puede_subir, egui::Button::new(".."))
+                        .on_hover_text(tx.subir)
+                        .clicked()
+                        && let Some(padre) = dialogo.dir.parent()
+                    {
+                        entrar = Some(padre.to_path_buf());
+                    }
+                    ui.label(dialogo.dir.display().to_string());
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        if dialogo.entradas.is_empty() {
+                            ui.label(egui::RichText::new(tx.carpeta_vacia).weak());
+                        }
+                        for entrada in &dialogo.entradas {
+                            // Las carpetas se distinguen por la barra final,
+                            // sin depender de iconos que puedan faltar.
+                            let etiqueta = if entrada.es_dir {
+                                format!("{}/", entrada.nombre)
+                            } else {
+                                entrada.nombre.clone()
+                            };
+                            let seleccionada =
+                                dialogo.seleccion.as_deref() == Some(entrada.ruta.as_path());
+                            let respuesta = ui.selectable_label(seleccionada, etiqueta);
+                            if respuesta.clicked() {
+                                if entrada.es_dir {
+                                    entrar = Some(entrada.ruta.clone());
+                                } else {
+                                    dialogo.seleccion = Some(entrada.ruta.clone());
+                                    dialogo.confirmar_sobrescritura = false;
+                                    if dialogo.modo == ModoDialogo::Guardar
+                                        && let Some(tallo) =
+                                            entrada.ruta.file_stem().and_then(|s| s.to_str())
+                                    {
+                                        dialogo.nombre = tallo.to_string();
+                                    }
+                                }
+                            }
+                            if respuesta.double_clicked()
+                                && !entrada.es_dir
+                                && dialogo.modo == ModoDialogo::Abrir
+                            {
+                                accion = Some(AccionDialogo::Abrir(entrada.ruta.clone()));
+                            }
+                        }
+                    });
+
+                if let Some(dir) = entrar.take() {
+                    dialogo.entrar(dir);
+                }
+
+                if dialogo.modo == ModoDialogo::Guardar {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(tx.archivo);
+                        if ui.text_edit_singleline(&mut dialogo.nombre).changed() {
+                            // Si cambia el nombre, la pregunta de sobrescribir
+                            // vuelve a empezar.
+                            dialogo.confirmar_sobrescritura = false;
+                        }
+                    });
+                }
+
+                if !dialogo.error.is_empty() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, &dialogo.error);
+                }
+
+                if dialogo.modo == ModoDialogo::Guardar && dialogo.confirmar_sobrescritura {
+                    let nombre = nombre_archivo_glb(&dialogo.nombre);
+                    ui.colored_label(
+                        egui::Color32::LIGHT_YELLOW,
+                        tx.el_archivo_existe.replace("{}", &nombre),
+                    );
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let etiqueta = if dialogo.confirmar_sobrescritura {
+                        tx.sobrescribir
+                    } else {
+                        match dialogo.modo {
+                            ModoDialogo::Abrir => tx.abrir,
+                            ModoDialogo::Guardar => tx.guardar,
+                        }
+                    };
+                    let puede = match dialogo.modo {
+                        ModoDialogo::Abrir => dialogo.seleccion.is_some(),
+                        ModoDialogo::Guardar => true,
+                    };
+                    if ui.add_enabled(puede, egui::Button::new(etiqueta)).clicked() {
+                        match dialogo.modo {
+                            ModoDialogo::Abrir => {
+                                if let Some(ruta) = dialogo.seleccion.clone() {
+                                    accion = Some(AccionDialogo::Abrir(ruta));
+                                }
+                            }
+                            ModoDialogo::Guardar => {
+                                let ruta = dialogo.dir.join(nombre_archivo_glb(&dialogo.nombre));
+                                if ruta.exists() && !dialogo.confirmar_sobrescritura {
+                                    dialogo.confirmar_sobrescritura = true;
+                                } else {
+                                    accion = Some(AccionDialogo::Guardar(ruta));
+                                }
+                            }
+                        }
+                    }
+                    if ui.button(tx.cancelar).clicked() {
+                        cancelado = true;
+                    }
+                });
+            });
+
+        if cancelado {
+            abierto = false;
+        }
+
+        let mut cerrar = !abierto;
+        match accion {
+            Some(AccionDialogo::Abrir(ruta)) => match importar_glb(&ruta) {
+                Ok(data) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.mensaje = cargar_proyecto(&mut st, data, &ruta);
+                    drop(st);
+                    self.reiniciar_historial();
+                    self.proyectos = listar_proyectos();
+                    cerrar = true;
+                }
+                Err(e) => dialogo.error = e,
+            },
+            Some(AccionDialogo::Guardar(ruta)) => {
+                let mut st = self.state.lock().unwrap();
+                match guardar_proyecto(&mut st, &ruta) {
+                    Ok(msg) => {
+                        st.mensaje = msg;
+                        st.project_path = Some(ruta.clone());
+                        if let Some(tallo) = ruta.file_stem().and_then(|s| s.to_str()) {
+                            st.project_name = tallo.to_string();
+                        }
+                        drop(st);
+                        self.proyectos = listar_proyectos();
+                        cerrar = true;
+                    }
+                    Err(e) => dialogo.error = e,
+                }
+            }
+            None => {}
+        }
+
+        if !cerrar {
+            self.dialogo = Some(dialogo);
+        }
     }
 }
 
@@ -951,6 +1338,7 @@ impl eframe::App for UiApp {
                 self.borrado_pendiente = None;
             }
         }
+        self.mostrar_dialogo(ctx);
         self.actualizar_historial(now);
         ctx.request_repaint();
     }
@@ -1994,18 +2382,7 @@ impl UiApp {
 
             ui.horizontal(|ui| {
                 if ui.button(self.tx().guardar).clicked() {
-                    let nombre = if state.project_name.trim().is_empty() {
-                        "mi_proyecto".to_string()
-                    } else {
-                        state.project_name.trim().to_string()
-                    };
-                    let path = proyectos_dir().join(format!("{}.glb", sanitize_filename(&nombre)));
-                    match guardar_proyecto(state, &path) {
-                        Ok(msg) => state.mensaje = msg,
-                        Err(e) => state.mensaje = format!("Error: {}", e),
-                    }
-                    state.project_path = Some(path);
-                    self.proyectos = listar_proyectos();
+                    self.abrir_dialogo(ModoDialogo::Guardar, state);
                 }
                 if ui.button(self.tx().guardar_cambios).clicked() {
                     if let Some(path) = state.project_path.clone() {
@@ -2018,7 +2395,7 @@ impl UiApp {
                     }
                 }
                 if ui.button(self.tx().cargar).clicked() {
-                    self.proyectos = listar_proyectos();
+                    self.abrir_dialogo(ModoDialogo::Abrir, state);
                 }
             });
 
@@ -2049,17 +2426,7 @@ impl UiApp {
                                 let path = proyectos_dir().join(format!("{}.glb", nombre));
                                 match importar_glb(&path) {
                                     Ok(data) => {
-                                        let nombre = nombre.clone();
-                                        state.mensaje = if data.migrado_desde.is_some() {
-                                            format!(
-                                                "Proyecto cargado y migrado: {}. Antes de \
-                                                 sobrescribirlo se guardará una copia .bak.",
-                                                path.display()
-                                            )
-                                        } else {
-                                            format!("Proyecto cargado: {}", path.display())
-                                        };
-                                        aplicar_proyecto(state, data, nombre, path);
+                                        state.mensaje = cargar_proyecto(state, data, &path);
                                         self.reiniciar_historial();
                                     }
                                     Err(e) => state.mensaje = e,
@@ -2309,6 +2676,53 @@ mod tests {
             huella_vista: 0,
             cambio_pendiente: false,
             ultimo_cambio: 0.0,
+            dialogo: None,
+        }
+    }
+
+    #[test]
+    fn el_nombre_de_archivo_siempre_termina_en_glb() {
+        assert_eq!(nombre_archivo_glb("mi cubo"), "mi_cubo.glb");
+        assert_eq!(nombre_archivo_glb("Proyecto.glb"), "Proyecto.glb");
+        assert_eq!(nombre_archivo_glb("otro.GLB"), "otro.glb");
+        assert_eq!(nombre_archivo_glb("   "), "mi_proyecto.glb");
+        assert_eq!(nombre_archivo_glb("../fuera"), "___fuera.glb");
+    }
+
+    #[test]
+    fn el_dialogo_lista_carpetas_y_solo_glb() {
+        let dir = std::env::temp_dir().join("simplified3d_dialogo_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Zeta")).unwrap();
+        std::fs::write(dir.join("b.glb"), b"x").unwrap();
+        std::fs::write(dir.join("a.GLB"), b"x").unwrap();
+        std::fs::write(dir.join("nota.txt"), b"x").unwrap();
+        std::fs::write(dir.join(".oculto.glb"), b"x").unwrap();
+
+        let entradas = listar_para_dialogo(&dir).unwrap();
+        let nombres: Vec<&str> = entradas.iter().map(|e| e.nombre.as_str()).collect();
+        // Carpetas primero y, dentro de cada grupo, orden alfabético sin
+        // distinguir mayúsculas. Se ignora lo que no sea .glb o empiece por punto.
+        assert_eq!(nombres, vec!["Zeta", "a.GLB", "b.glb"]);
+        assert!(entradas[0].es_dir);
+        assert!(!entradas[1].es_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn el_dialogo_de_archivos_se_dibuja_sin_panicos() {
+        for modo in [ModoDialogo::Abrir, ModoDialogo::Guardar] {
+            let mut app = app_de_prueba();
+            app.dialogo = Some(DialogoArchivo::nuevo(
+                modo,
+                std::env::temp_dir(),
+                "proyecto".into(),
+            ));
+            let ctx = egui::Context::default();
+            // egui puede dibujar sin ventana real; así comprobamos que el
+            // diálogo no tiene identificadores duplicados ni pánicos.
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.mostrar_dialogo(ctx));
+            assert!(app.dialogo.is_some(), "el diálogo debe seguir abierto");
         }
     }
 
