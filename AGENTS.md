@@ -41,6 +41,7 @@ Reglas del workspace:
 - Ventana UI (eframe/egui) con 4 pestañas: Lienzo, Forma, Avanzado, Proyecto
 - Guardado/carga de proyectos en un solo archivo `.glb` (mallas + texturas embebidas + metadatos de edición en `extras`)
 - El `.glb` se abre directamente en Blender/Unity; también la app lo vuelve a cargar para seguir editando
+- Papelera con recuperación de **48 h** para formas y grupos (borrar no destruye), con confirmación opcional guardada en `ajustes.json`
 
 ## Controles 3D (afectan toda la escena)
 - Flechas: mover X/Y
@@ -219,7 +220,7 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Mapa de dependencias final: `app → {core, io, render}`; `io → core`; `render → {core, geometry, materials}`; `materials → core`; `core → geometry`. El animador podrá dibujar su escena con `simplified-render` y poner sus propios controles encima.
 
 ## Correcciones pequeñas (antes del animador)
-- **Confirmación al borrar**: el botón `X` de formas y grupos ya no borra al instante. Abre una ventana centrada («¿Seguro que quieres borrar «nombre»?» + Borrar/Cancelar). El estado vive en `UiApp::borrado_pendiente: Option<BorradoPendiente>` (`Forma(idx)` / `Grupo(idx)`); al confirmar se reindexan `forma_activa`/`grupo_activo` igual que antes y se marcan `shape_dirty` + `dirty`.
+- **Confirmación al borrar**: el botón `X` de formas y grupos ya no borra al instante. Abre una ventana centrada («¿Seguro que quieres borrar «nombre»?» + Borrar/Cancelar). Desde la papelera esta confirmación se puede desactivar (ver «Papelera» al final). El estado vive en `UiApp::borrado_pendiente: Option<BorradoPendiente>` (`Forma(idx)` / `Grupo(idx)`); al confirmar se reindexan `forma_activa`/`grupo_activo` igual que antes y se marcan `shape_dirty` + `dirty`.
 - **Etiqueta de idioma traducida**: `"Language:"` pasó a ser el campo `Texts::idioma` (Idioma / Language / Langue). Se añadieron también `confirmar_borrado`, `seguro_borrar`, `borrar` y `cancelar` a las tres tablas de textos.
 - **Carrera de texturas resuelta**: `FormaData.revision: u64` (en `simplified-core`, con `#[serde(skip)]`, no se guarda en el `.glb`) sube cada vez que cambian los píxeles mediante `SharedState::marcar_pixeles()`. `ShapeGroup.revision` (en `simplified-render`) guarda la versión que hay en la GPU; el bucle del visor sube las texturas de **cada** forma cuya revisión no coincida, no solo la activa. Así, pintar la forma A y cambiar a B en el mismo frame ya no puede subir los píxeles de A a la textura de B. Al recrear texturas por cambio de resolución se sincroniza `sg.revision`.
 - **Autoguardado**: añadir, copiar y borrar formas (y borrar grupos) ahora marcan `dirty`, así que también disparan el autoguardado; antes solo marcaban `shape_dirty` y esos cambios no se guardaban solos.
@@ -238,13 +239,14 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Limitación conocida: las fotos completas ocupan memoria (cada una incluye todos los píxeles); con proyectos muy grandes y 50 pasos puede notarse. Si hiciera falta, se puede bajar el límite o pasar a diferencias por acción más adelante.
 
 ## Versión y migración de proyectos
-- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **1**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
+- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **2**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
 - **Migración antes de convertir**: `importar_glb` no deserializa directamente a `ProjectData`. Primero clona el `extras` como `serde_json::Value` y llama a `migrar_extras`, que trabaja con el JSON en crudo (los nombres de campo pueden haber cambiado), y solo después hace `serde_json::from_value`. Así los errores de campos nuevos no dependen de `#[serde(default)]` disperso por todas las estructuras.
 - **Paso 0 → 1**:
   - Renombra `esfera_segmentos` → `segmentos` (nombre antiguo del mismo dato).
   - Rellena con los valores de `FormaData::new` los campos que faltan en cada forma (`material`, `transparencia`, `grupo`, `bloqueada`, `oculta`, `segmentos`, parámetros de cilindro/cono/cápsula/plano, etc.). No se duplican números: se serializa una forma nueva y se copian solo las claves ausentes.
   - Añade valores por defecto de nivel superior si faltan (`forma_activa`, `tex_size`, `paleta`, `fill_color`, `grupos`).
   - Escribe `version_proyecto = 1`.
+- **Paso 1 → 2**: añade `papelera: []` si falta (los proyectos guardados antes de la papelera no la tienen).
 - **Regla para el futuro**: cualquier campo nuevo o renombrado en `ProjectData`, `FormaData` o `GrupoData` debe subir `VERSION_PROYECTO` y añadir su paso en `migrar_extras`. Un archivo con versión mayor que la actual se rechaza con un mensaje claro («se guardó con una versión más nueva… actualiza el programa») en vez de intentar leerlo a medias.
 - **Copia de seguridad**: `importar_glb` marca `ProjectData.migrado_desde` (campo `#[serde(skip)]`, no se guarda) cuando hubo migración. La app lo pasa a `SharedState.migrado_sin_convertir`. La primera vez que se guarde ese proyecto, `guardar_proyecto` llama a `copia_de_seguridad(path)`, que crea `archivo.glb.bak` solo si no existe, y después escribe el archivo nuevo. Así el original queda intacto aunque la migración tenga algún fallo.
 - **Sello de versión al guardar**: `exportar_glb` escribe siempre `extras.version_proyecto = VERSION_PROYECTO`, aunque quien construya el `ProjectData` se olvide de ponerlo. `ruta_copia_de_seguridad` centraliza el nombre `.bak`.
@@ -261,3 +263,12 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Al guardar se actualizan `project_path` y `project_name`; al abrir se usa `cargar_proyecto`, el mismo camino que la lista de proyectos (mensaje de migración incluido).
 - El diálogo se dibuja después del panel central con `mostrar_dialogo(ctx)`. Se saca de `self` con `.take()` mientras se dibuja para no pelearse con el préstamo mutable del resto de la app; si la acción falla, se vuelve a guardar y el error se muestra dentro del propio diálogo.
 - Tests nuevos: `el_nombre_de_archivo_siempre_termina_en_glb`, `el_dialogo_lista_carpetas_y_solo_glb` y `el_dialogo_de_archivos_se_dibuja_sin_panicos` (este último dibuja con `egui::Context::default()` sin ventana real). Total **30 tests** (6 core + 4 geometry + 9 io + 3 render + 8 app), clippy 0 avisos.
+
+## Papelera y confirmación al borrar
+- Borrar una forma o un grupo ya **no destruye nada**: se mueve a `SharedState.papelera` (`Vec<ElementoPapelera>`, en `simplified-core`). El estado se guarda dentro del proyecto (`ProjectData.papelera`), así que sobrevive a cerrar y abrir.
+- **48 horas**: cada elemento guarda `eliminada` (segundos Unix) y se descarta solo cuando pasan `SEGUNDOS_PAPELERA = 48*3600`. Funciones en `simplified-core`: `expirado`, `horas_restantes` y `limpiar_papelera`. Se limpia al abrir el proyecto, al guardar y cada frame en la pestaña Proyecto. Un reloj atrasado nunca borra de más (`saturating_sub`).
+- **Confirmación opcional**: `Ajustes { confirmar_borrado }` (por defecto `true`) se guarda en `simplified_proyectos/ajustes.json`. Si está desactivada, el botón `X` mueve a la papelera directamente; si está activada, aparece la ventana de confirmación. En ambos casos acaba en la papelera.
+- **Restaurar**: una forma vuelve al final de la escena y sin grupo (los índices pueden haber cambiado). Un grupo se recrea al final y se vuelven a enlazar por nombre solo las formas **sin grupo**, para no robarle miembros a otro grupo. Un grupo no borra a sus formas: al borrarlo, sus miembros quedan sueltos.
+- La papelera aparece en la pestaña Proyecto con cada elemento, las horas que le quedan y un botón **Restaurar**; **Vaciar papelera** pide confirmación antes de borrar de verdad.
+- Como la papelera y el borrado/restauración entran en `huella()`, deshacer/rehacer también los recupera.
+- Tests: core (`la_papelera_expira_a_las_48_horas`, `las_horas_restantes_se_redondean_hacia_arriba`, `limpiar_la_papelera_quita_solo_lo_expirado`), io (`migra_un_proyecto_v1_a_la_papelera_vacia`, `la_papelera_expirada_no_sobrevive_al_abrir`, `los_ajustes_se_leen_y_se_guardan`), app (`borrar_mueve_a_la_papelera_y_restaurar_devuelve`, `restaurar_un_grupo_vuelve_a_enlazar_sus_miembros`, `sin_confirmacion_el_borrado_va_directo_a_la_papelera`, `la_pestana_proyecto_se_dibuja_con_papelera`). Total **40 tests** (9 core + 4 geometry + 12 io + 3 render + 12 app), clippy 0 avisos.

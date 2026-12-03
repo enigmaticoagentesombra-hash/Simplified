@@ -18,10 +18,13 @@
 //! Hilos: la interfaz corre en el hilo principal y el visor 3D en otro;
 //! ambos comparten el estado con `Arc<Mutex<SharedState>>`.
 
-use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, redimensionar_pixeles};
+use simplified_core::{
+    ElementoPapelera, FormaData, FormaPapelera, FormaTipo, GrupoData, GrupoPapelera, MaterialTipo,
+    ahora_unix, limpiar_papelera, redimensionar_pixeles,
+};
 use simplified_io::{
-    ProjectData, VERSION_PROYECTO, copia_de_seguridad, exportar_glb, importar_glb,
-    sanitize_filename,
+    Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
+    guardar_ajustes, importar_glb, sanitize_filename,
 };
 use simplified_render::{ShapeGroup, agregar_cielo, crear_textura, rebuild_shapes, subir_textura};
 use std::path::{Path, PathBuf};
@@ -42,6 +45,8 @@ struct SharedState {
     project_path: Option<PathBuf>,
     shape_dirty: bool,
     grupos: Vec<GrupoData>,
+    /// Formas y grupos borrados que aún se pueden recuperar durante 48 h.
+    papelera: Vec<ElementoPapelera>,
     /// El proyecto se abrió de una versión antigua y todavía no se ha
     /// sobrescrito con el formato nuevo. La primera vez que se guarde se
     /// creará una copia `.glb.bak` del original.
@@ -66,6 +71,7 @@ impl SharedState {
             project_path: None,
             shape_dirty: true,
             grupos: Vec::new(),
+            papelera: Vec::new(),
             migrado_sin_convertir: false,
         }
     }
@@ -79,6 +85,7 @@ impl SharedState {
             paleta: self.paleta,
             fill_color: self.fill_color,
             grupos: self.grupos.clone(),
+            papelera: self.papelera.clone(),
             version_proyecto: VERSION_PROYECTO,
             migrado_desde: None,
         }
@@ -166,6 +173,13 @@ impl SharedState {
             f32s(&g.rotacion, &mut h);
             f32s(&g.escala, &mut h);
         }
+        // La papelera también forma parte del documento: borrar o restaurar
+        // debe crear un paso de deshacer.
+        self.papelera.len().hash(&mut h);
+        for e in &self.papelera {
+            e.nombre().hash(&mut h);
+            e.eliminado().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -195,6 +209,56 @@ impl SharedState {
         if let Some(f) = self.formas.get_mut(forma_idx) {
             f.grupo = grupo;
         }
+    }
+
+    /// Mueve una forma a la papelera (no la destruye). Se conserva al menos
+    /// una forma en la escena, porque la app siempre necesita una activa.
+    fn mover_forma_a_papelera(&mut self, idx: usize) {
+        if idx >= self.formas.len() || self.formas.len() <= 1 {
+            return;
+        }
+        let forma = self.formas.remove(idx);
+        self.papelera.push(ElementoPapelera::Forma(FormaPapelera {
+            forma,
+            eliminada: ahora_unix(),
+        }));
+
+        if idx < self.forma_activa {
+            self.forma_activa -= 1;
+        } else if idx == self.forma_activa {
+            self.forma_activa = self.forma_activa.min(self.formas.len().saturating_sub(1));
+        }
+        self.shape_dirty = true;
+        self.dirty = true;
+    }
+
+    /// Mueve un grupo a la papelera. Las formas que contenía siguen en la
+    /// escena, pero quedan sin grupo; al restaurar se vuelven a enlazar por
+    /// nombre.
+    fn mover_grupo_a_papelera(&mut self, idx: usize) {
+        if idx >= self.grupos.len() {
+            return;
+        }
+        let grupo = self.grupos[idx].clone();
+        let miembros = self
+            .formas
+            .iter()
+            .filter(|f| f.grupo == Some(idx))
+            .map(|f| f.nombre.clone())
+            .collect();
+        self.borrar_grupo(idx);
+        self.papelera.push(ElementoPapelera::Grupo(GrupoPapelera {
+            grupo,
+            miembros,
+            eliminado: ahora_unix(),
+        }));
+        self.shape_dirty = true;
+        self.dirty = true;
+    }
+
+    /// Borra de verdad lo que ya cumplió 48 horas en la papelera.
+    fn limpiar_papelera(&mut self) -> usize {
+        limpiar_papelera(&mut self.papelera, ahora_unix())
     }
 }
 
@@ -227,6 +291,8 @@ fn proyecto_para_guardar(state: &SharedState) -> ProjectData {
     for forma in &mut proyecto.formas {
         forma.oculta = false;
     }
+    // Lo caducado no llega al archivo aunque la app lleve mucho tiempo abierta.
+    limpiar_papelera(&mut proyecto.papelera, ahora_unix());
     proyecto
 }
 
@@ -251,6 +317,8 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     state.paleta = data.paleta;
     state.fill_color = data.fill_color;
     state.grupos = data.grupos;
+    state.papelera = data.papelera;
+    state.limpiar_papelera();
     state.project_name = nombre;
     state.project_path = Some(path);
     state.shape_dirty = true;
@@ -264,6 +332,39 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     // Un proyecto se abre siempre con todo visible, aunque el archivo guardado
     // tuviera formas ocultas.
     hacer_visible_todo(state);
+}
+
+/// Saca un elemento de la papelera y lo devuelve a la escena.
+///
+/// Una forma restaurada se añade al final y sin grupo (los índices de grupo
+/// pueden haber cambiado). Un grupo se recrea al final y se vuelven a enlazar
+/// las formas cuyo nombre coincide con el que tenían al borrarlo.
+fn restaurar_de_papelera(state: &mut SharedState, idx: usize) {
+    if idx >= state.papelera.len() {
+        return;
+    }
+    match state.papelera.remove(idx) {
+        ElementoPapelera::Forma(p) => {
+            let mut forma = p.forma;
+            forma.grupo = None;
+            state.formas.push(forma);
+            state.forma_activa = state.formas.len() - 1;
+        }
+        ElementoPapelera::Grupo(p) => {
+            let grupo_idx = state.grupos.len();
+            for forma in &mut state.formas {
+                // Solo se enlazan formas sin grupo, para no robarle miembros
+                // a otro grupo que se llamara igual.
+                if forma.grupo.is_none() && p.miembros.iter().any(|nombre| nombre == &forma.nombre)
+                {
+                    forma.grupo = Some(grupo_idx);
+                }
+            }
+            state.grupos.push(p.grupo);
+        }
+    }
+    state.shape_dirty = true;
+    state.dirty = true;
 }
 
 /// Carga en `state` un proyecto ya leído y devuelve el mensaje para mostrar.
@@ -287,6 +388,12 @@ fn cargar_proyecto(state: &mut SharedState, data: ProjectData, path: &Path) -> S
     };
     aplicar_proyecto(state, data, nombre, path.to_path_buf());
     mensaje
+}
+
+/// Archivo donde viven las preferencias de la app (`ajustes.json`), junto a
+/// los proyectos.
+fn ajustes_path() -> PathBuf {
+    proyectos_dir().join("ajustes.json")
 }
 
 fn listar_proyectos() -> Vec<String> {
@@ -354,6 +461,8 @@ fn main() {
         cambio_pendiente: false,
         ultimo_cambio: 0.0,
         dialogo: None,
+        ajustes: cargar_ajustes(&ajustes_path()),
+        vaciar_pendiente: false,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
@@ -595,6 +704,13 @@ struct Texts {
     carpeta_vacia: &'static str,
     el_archivo_existe: &'static str,
     sobrescribir: &'static str,
+    papelera: &'static str,
+    confirmar_antes_borrar: &'static str,
+    restaurar: &'static str,
+    vaciar_papelera: &'static str,
+    papelera_vacia: &'static str,
+    horas_restantes: &'static str,
+    borrado_a_papelera: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -676,6 +792,13 @@ const TEXTS: [Texts; 3] = [
         carpeta_vacia: "(No hay proyectos .glb en esta carpeta)",
         el_archivo_existe: "«{}» ya existe. ¿Quieres reemplazarlo?",
         sobrescribir: "Reemplazar",
+        papelera: "Papelera",
+        confirmar_antes_borrar: "Confirmar antes de borrar",
+        restaurar: "Restaurar",
+        vaciar_papelera: "Vaciar papelera",
+        papelera_vacia: "La papelera está vacía.",
+        horas_restantes: "Se borra en {} h",
+        borrado_a_papelera: "«{}» se movió a la papelera. Se borrará para siempre en 48 h.",
     },
     Texts {
         lienzo: "Canvas",
@@ -755,6 +878,13 @@ const TEXTS: [Texts; 3] = [
         carpeta_vacia: "(No .glb projects in this folder)",
         el_archivo_existe: "«{}» already exists. Replace it?",
         sobrescribir: "Replace",
+        papelera: "Trash",
+        confirmar_antes_borrar: "Confirm before deleting",
+        restaurar: "Restore",
+        vaciar_papelera: "Empty trash",
+        papelera_vacia: "The trash is empty.",
+        horas_restantes: "Deleted in {} h",
+        borrado_a_papelera: "«{}» moved to the trash. It will be permanently deleted in 48 h.",
     },
     Texts {
         lienzo: "Toile",
@@ -834,6 +964,13 @@ const TEXTS: [Texts; 3] = [
         carpeta_vacia: "(Aucun projet .glb dans ce dossier)",
         el_archivo_existe: "«{}» existe déjà. Le remplacer ?",
         sobrescribir: "Remplacer",
+        papelera: "Corbeille",
+        confirmar_antes_borrar: "Confirmer avant de supprimer",
+        restaurar: "Restaurer",
+        vaciar_papelera: "Vider la corbeille",
+        papelera_vacia: "La corbeille est vide.",
+        horas_restantes: "Supprimé dans {} h",
+        borrado_a_papelera: "«{}» déplacé dans la corbeille. Il sera supprimé définitivement dans 48 h.",
     },
 ];
 struct UiApp {
@@ -865,6 +1002,10 @@ struct UiApp {
     ultimo_cambio: f64,
     /// Diálogo de archivos abierto (abrir o guardar), si hay alguno.
     dialogo: Option<DialogoArchivo>,
+    /// Preferencias de la app (hoy: si hay que confirmar antes de borrar).
+    ajustes: Ajustes,
+    /// El usuario pidió vaciar la papelera y falta confirmar.
+    vaciar_pendiente: bool,
 }
 
 impl UiApp {
@@ -973,6 +1114,87 @@ impl UiApp {
         }
         self.historial_pos += 1;
         self.restaurar(self.historial_pos);
+    }
+
+    /// Mueve a la papelera lo que el usuario pidió borrar y ajusta la
+    /// selección activa.
+    fn borrar_elemento(&mut self, pendiente: BorradoPendiente) {
+        let mut st = self.state.lock().unwrap();
+        match pendiente {
+            BorradoPendiente::Forma(i) => {
+                let nombre = st.formas.get(i).map(|f| f.nombre.clone());
+                st.mover_forma_a_papelera(i);
+                if let Some(nombre) = nombre {
+                    st.mensaje = self.tx().borrado_a_papelera.replace("{}", &nombre);
+                }
+            }
+            BorradoPendiente::Grupo(i) => {
+                if i < st.grupos.len() {
+                    let nombre = st.grupos[i].nombre.clone();
+                    st.mover_grupo_a_papelera(i);
+                    if i < self.grupo_activo {
+                        self.grupo_activo -= 1;
+                    } else if self.grupo_activo >= st.grupos.len() {
+                        self.grupo_activo = st.grupos.len().saturating_sub(1);
+                    }
+                    st.mensaje = self.tx().borrado_a_papelera.replace("{}", &nombre);
+                }
+            }
+        }
+    }
+
+    /// Si el usuario pidió borrar algo, lo confirma (o lo hace directo si la
+    /// confirmación está desactivada). En ambos casos acaba en la papelera.
+    fn resolver_borrado_pendiente(&mut self, ctx: &egui::Context) {
+        let Some(pendiente) = self.borrado_pendiente else {
+            return;
+        };
+
+        if !self.ajustes.confirmar_borrado {
+            self.borrar_elemento(pendiente);
+            self.borrado_pendiente = None;
+            return;
+        }
+
+        let nombre = {
+            let st = self.state.lock().unwrap();
+            match pendiente {
+                BorradoPendiente::Forma(i) => st
+                    .formas
+                    .get(i)
+                    .map(|f| f.nombre.clone())
+                    .unwrap_or_default(),
+                BorradoPendiente::Grupo(i) => st
+                    .grupos
+                    .get(i)
+                    .map(|g| g.nombre.clone())
+                    .unwrap_or_default(),
+            }
+        };
+        let mut confirmar = false;
+        let mut cancelar = false;
+        egui::Window::new(self.tx().confirmar_borrado)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(self.tx().seguro_borrar.replace("{}", &nombre));
+                ui.horizontal(|ui| {
+                    if ui.button(self.tx().borrar).clicked() {
+                        confirmar = true;
+                    }
+                    if ui.button(self.tx().cancelar).clicked() {
+                        cancelar = true;
+                    }
+                });
+            });
+
+        if confirmar {
+            self.borrar_elemento(pendiente);
+        }
+        if confirmar || cancelar {
+            self.borrado_pendiente = None;
+        }
     }
 
     /// Abre el diálogo de archivos en la carpeta del proyecto actual (o en la
@@ -1273,71 +1495,8 @@ impl eframe::App for UiApp {
             }
         });
 
-        // Confirmación antes de borrar: evita perder una forma o un grupo
-        // por un clic accidental.
-        if let Some(pendiente) = self.borrado_pendiente {
-            let nombre = {
-                let st = self.state.lock().unwrap();
-                match pendiente {
-                    BorradoPendiente::Forma(i) => st
-                        .formas
-                        .get(i)
-                        .map(|f| f.nombre.clone())
-                        .unwrap_or_default(),
-                    BorradoPendiente::Grupo(i) => st
-                        .grupos
-                        .get(i)
-                        .map(|g| g.nombre.clone())
-                        .unwrap_or_default(),
-                }
-            };
-            let mut confirmar = false;
-            let mut cancelar = false;
-            egui::Window::new(self.tx().confirmar_borrado)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(self.tx().seguro_borrar.replace("{}", &nombre));
-                    ui.horizontal(|ui| {
-                        if ui.button(self.tx().borrar).clicked() {
-                            confirmar = true;
-                        }
-                        if ui.button(self.tx().cancelar).clicked() {
-                            cancelar = true;
-                        }
-                    });
-                });
-
-            if confirmar {
-                let mut st = self.state.lock().unwrap();
-                match pendiente {
-                    BorradoPendiente::Forma(i) if i < st.formas.len() && st.formas.len() > 1 => {
-                        if i < st.forma_activa {
-                            st.forma_activa -= 1;
-                        } else if i == st.forma_activa {
-                            st.forma_activa =
-                                st.forma_activa.min(st.formas.len().saturating_sub(2));
-                        }
-                        st.formas.remove(i);
-                        st.shape_dirty = true;
-                        st.dirty = true;
-                    }
-                    BorradoPendiente::Grupo(i) if i < st.grupos.len() => {
-                        st.borrar_grupo(i);
-                        if i < self.grupo_activo {
-                            self.grupo_activo -= 1;
-                        }
-                        st.shape_dirty = true;
-                        st.dirty = true;
-                    }
-                    _ => {}
-                }
-                self.borrado_pendiente = None;
-            } else if cancelar {
-                self.borrado_pendiente = None;
-            }
-        }
+        // Borrar ya no destruye: mueve a la papelera, con o sin confirmación.
+        self.resolver_borrado_pendiente(ctx);
         self.mostrar_dialogo(ctx);
         self.actualizar_historial(now);
         ctx.request_repaint();
@@ -2437,6 +2596,82 @@ impl UiApp {
             }
 
             ui.separator();
+            let mut confirmar = self.ajustes.confirmar_borrado;
+            if ui
+                .checkbox(&mut confirmar, self.tx().confirmar_antes_borrar)
+                .changed()
+            {
+                self.ajustes.confirmar_borrado = confirmar;
+                if let Err(e) = guardar_ajustes(&ajustes_path(), &self.ajustes) {
+                    state.mensaje = format!("No se pudieron guardar los ajustes: {}", e);
+                }
+            }
+
+            ui.separator();
+            ui.heading(self.tx().papelera);
+            // Lo que ya cumplió 48 h desaparece de la vista aunque la app
+            // lleve horas abierta.
+            state.limpiar_papelera();
+            let ahora = ahora_unix();
+            let mut restaurar: Option<usize> = None;
+
+            if state.papelera.is_empty() {
+                ui.label(egui::RichText::new(self.tx().papelera_vacia).weak());
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for (i, elem) in state.papelera.iter().enumerate() {
+                            let tipo = match elem {
+                                ElementoPapelera::Forma(_) => self.tx().forma,
+                                ElementoPapelera::Grupo(_) => self.tx().agrupaciones,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}: {}", tipo, elem.nombre()));
+                                ui.label(
+                                    egui::RichText::new(
+                                        self.tx().horas_restantes.replace(
+                                            "{}",
+                                            &elem.horas_restantes(ahora).to_string(),
+                                        ),
+                                    )
+                                    .weak(),
+                                );
+                                if ui.button(self.tx().restaurar).clicked() {
+                                    restaurar = Some(i);
+                                }
+                            });
+                        }
+                    });
+
+                if let Some(i) = restaurar {
+                    let nombre = state
+                        .papelera
+                        .get(i)
+                        .map(|e| e.nombre().to_string())
+                        .unwrap_or_default();
+                    restaurar_de_papelera(state, i);
+                    state.mensaje = format!("{}: {}", self.tx().restaurar, nombre);
+                }
+
+                if self.vaciar_pendiente {
+                    ui.horizontal(|ui| {
+                        ui.label(self.tx().seguro_borrar.replace("{}", self.tx().papelera));
+                        if ui.button(self.tx().borrar).clicked() {
+                            state.papelera.clear();
+                            state.dirty = true;
+                            self.vaciar_pendiente = false;
+                        }
+                        if ui.button(self.tx().cancelar).clicked() {
+                            self.vaciar_pendiente = false;
+                        }
+                    });
+                } else if ui.button(self.tx().vaciar_papelera).clicked() {
+                    self.vaciar_pendiente = true;
+                }
+            }
+
+            ui.separator();
             if !state.mensaje.is_empty() {
                 ui.label(&state.mensaje);
             }
@@ -2677,6 +2912,8 @@ mod tests {
             cambio_pendiente: false,
             ultimo_cambio: 0.0,
             dialogo: None,
+            ajustes: Ajustes::default(),
+            vaciar_pendiente: false,
         }
     }
 
@@ -2707,6 +2944,103 @@ mod tests {
         assert!(entradas[0].es_dir);
         assert!(!entradas[1].es_dir);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn borrar_mueve_a_la_papelera_y_restaurar_devuelve() {
+        let mut app = app_de_prueba();
+        {
+            let mut st = app.state.lock().unwrap();
+            st.formas
+                .push(FormaData::new(FormaTipo::Esfera, 8, "bola".into()));
+            st.formas[1].posicion = [5.0, 0.0, 0.0];
+        }
+
+        app.borrar_elemento(BorradoPendiente::Forma(1));
+        {
+            let st = app.state.lock().unwrap();
+            assert_eq!(st.formas.len(), 1);
+            assert_eq!(st.papelera.len(), 1);
+            assert_eq!(st.papelera[0].nombre(), "bola");
+            assert!(st.dirty);
+        }
+
+        {
+            let mut st = app.state.lock().unwrap();
+            restaurar_de_papelera(&mut st, 0);
+            assert_eq!(st.formas.len(), 2);
+            assert_eq!(st.formas[1].nombre, "bola");
+            assert_eq!(st.formas[1].posicion[0], 5.0);
+            assert!(st.papelera.is_empty());
+        }
+    }
+
+    #[test]
+    fn restaurar_un_grupo_vuelve_a_enlazar_sus_miembros() {
+        let mut app = app_de_prueba();
+        {
+            let mut st = app.state.lock().unwrap();
+            st.formas
+                .push(FormaData::new(FormaTipo::Cubo, 8, "otra".into()));
+            let g = st.crear_grupo();
+            st.asignar_grupo(0, Some(g));
+            st.asignar_grupo(1, Some(g));
+        }
+
+        app.borrar_elemento(BorradoPendiente::Grupo(0));
+        {
+            let st = app.state.lock().unwrap();
+            assert!(st.grupos.is_empty());
+            assert_eq!(st.papelera.len(), 1);
+            assert!(st.formas.iter().all(|f| f.grupo.is_none()));
+        }
+
+        {
+            let mut st = app.state.lock().unwrap();
+            restaurar_de_papelera(&mut st, 0);
+            assert_eq!(st.grupos.len(), 1);
+            assert!(st.formas.iter().all(|f| f.grupo == Some(0)));
+        }
+    }
+
+    #[test]
+    fn sin_confirmacion_el_borrado_va_directo_a_la_papelera() {
+        let mut app = app_de_prueba();
+        app.ajustes.confirmar_borrado = false;
+        {
+            let mut st = app.state.lock().unwrap();
+            st.formas
+                .push(FormaData::new(FormaTipo::Cubo, 8, "otra".into()));
+        }
+        app.borrado_pendiente = Some(BorradoPendiente::Forma(1));
+
+        // No hace falta dibujar nada: sin confirmación se resuelve solo.
+        app.resolver_borrado_pendiente(&egui::Context::default());
+
+        let st = app.state.lock().unwrap();
+        assert!(app.borrado_pendiente.is_none());
+        assert_eq!(st.formas.len(), 1);
+        assert_eq!(st.papelera.len(), 1);
+    }
+
+    #[test]
+    fn la_pestana_proyecto_se_dibuja_con_papelera() {
+        let mut app = app_de_prueba();
+        {
+            let mut st = app.state.lock().unwrap();
+            st.papelera.push(ElementoPapelera::Forma(FormaPapelera {
+                forma: FormaData::new(FormaTipo::Cubo, 8, "vieja".into()),
+                eliminada: ahora_unix(),
+            }));
+        }
+        let state = app.state.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut st = state.lock().unwrap();
+                app.ui_proyecto(ui, &mut st);
+            });
+        });
     }
 
     #[test]

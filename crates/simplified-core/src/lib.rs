@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use simplified_geometry::{
     MallaDatos, malla_capsula, malla_esfera, malla_plano, mallas_cilindro, mallas_cono,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum FormaTipo {
@@ -321,6 +322,87 @@ impl FormaData {
     }
 }
 
+/// Cuántas horas se conserva algo en la papelera antes de borrarse de verdad.
+pub const HORAS_PAPELERA: u64 = 48;
+
+/// Segundos que se conserva algo en la papelera.
+pub const SEGUNDOS_PAPELERA: u64 = HORAS_PAPELERA * 60 * 60;
+
+/// Momento actual en segundos desde el 1 de enero de 1970 (hora Unix).
+pub fn ahora_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Una forma guardada en la papelera, con el momento en que se borró.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FormaPapelera {
+    pub forma: FormaData,
+    pub eliminada: u64,
+}
+
+/// Un grupo guardado en la papelera. `miembros` son los nombres de las formas
+/// que pertenecían al grupo al borrarlo; al restaurar se vuelven a enlazar las
+/// que sigan existiendo con ese nombre.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GrupoPapelera {
+    pub grupo: GrupoData,
+    pub miembros: Vec<String>,
+    pub eliminado: u64,
+}
+
+/// Algo que el usuario borró y todavía se puede recuperar.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "tipo")]
+pub enum ElementoPapelera {
+    Forma(FormaPapelera),
+    Grupo(GrupoPapelera),
+}
+
+impl ElementoPapelera {
+    /// Momento en que se borró, en segundos Unix.
+    pub fn eliminado(&self) -> u64 {
+        match self {
+            ElementoPapelera::Forma(f) => f.eliminada,
+            ElementoPapelera::Grupo(g) => g.eliminado,
+        }
+    }
+
+    /// Nombre visible para la interfaz.
+    pub fn nombre(&self) -> &str {
+        match self {
+            ElementoPapelera::Forma(f) => &f.forma.nombre,
+            ElementoPapelera::Grupo(g) => &g.grupo.nombre,
+        }
+    }
+
+    /// ¿Ya pasaron las 48 horas?
+    ///
+    /// Se usa `saturating_sub` para que un reloj atrasado no borre cosas por
+    /// error: si el tiempo "va hacia atrás", se considera reciente.
+    pub fn expirado(&self, ahora: u64) -> bool {
+        ahora.saturating_sub(self.eliminado()) >= SEGUNDOS_PAPELERA
+    }
+
+    /// Horas que le quedan antes de borrarse de verdad (redondeando hacia
+    /// arriba, para no mostrar "0 h" cuando aún queda un rato).
+    pub fn horas_restantes(&self, ahora: u64) -> u64 {
+        let pasado = ahora.saturating_sub(self.eliminado());
+        let quedan = SEGUNDOS_PAPELERA.saturating_sub(pasado);
+        quedan.div_ceil(3600)
+    }
+}
+
+/// Quita de la papelera lo que ya cumplió sus 48 horas. Devuelve cuántos
+/// elementos se borraron.
+pub fn limpiar_papelera(papelera: &mut Vec<ElementoPapelera>, ahora: u64) -> usize {
+    let antes = papelera.len();
+    papelera.retain(|e| !e.expirado(ahora));
+    antes - papelera.len()
+}
+
 /// Cambia el tamaño de todas las caras (8×8 → 32×32, etc.) sin deformarlas:
 /// cada píxel de origen se estira o se encoge de forma proporcional
 /// ("vecino más cercano", el método clásico de pixel-art).
@@ -471,5 +553,43 @@ mod tests {
         f.actualizar_vertices();
         assert_eq!(f.shape_vertices[0], [-1.0, -1.0, 1.0]);
         assert_eq!(f.shape_vertices[6], [1.0, 1.0, -1.0]);
+    }
+
+    fn forma_en_papelera(eliminada: u64) -> ElementoPapelera {
+        ElementoPapelera::Forma(FormaPapelera {
+            forma: FormaData::new(FormaTipo::Cubo, 8, "vieja".into()),
+            eliminada,
+        })
+    }
+
+    #[test]
+    fn la_papelera_expira_a_las_48_horas() {
+        let ahora = 1_000_000;
+        assert!(!forma_en_papelera(ahora - SEGUNDOS_PAPELERA + 1).expirado(ahora));
+        assert!(forma_en_papelera(ahora - SEGUNDOS_PAPELERA).expirado(ahora));
+        assert!(!forma_en_papelera(ahora + 500).expirado(ahora));
+    }
+
+    #[test]
+    fn las_horas_restantes_se_redondean_hacia_arriba() {
+        let ahora = 1_000_000;
+        let reciente = forma_en_papelera(ahora);
+        assert_eq!(reciente.horas_restantes(ahora), 48);
+        let casi = forma_en_papelera(ahora - (47 * 3600 + 1800));
+        assert_eq!(casi.horas_restantes(ahora), 1);
+        let viejo = forma_en_papelera(ahora - SEGUNDOS_PAPELERA);
+        assert_eq!(viejo.horas_restantes(ahora), 0);
+    }
+
+    #[test]
+    fn limpiar_la_papelera_quita_solo_lo_expirado() {
+        let ahora = 1_000_000;
+        let mut papelera = vec![
+            forma_en_papelera(ahora - SEGUNDOS_PAPELERA - 1),
+            forma_en_papelera(ahora - 10),
+        ];
+        assert_eq!(limpiar_papelera(&mut papelera, ahora), 1);
+        assert_eq!(papelera.len(), 1);
+        assert_eq!(papelera[0].nombre(), "vieja");
     }
 }

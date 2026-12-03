@@ -9,14 +9,17 @@
 //! no sabe nada de ventanas ni de botones.
 
 use serde::{Deserialize, Serialize};
-use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma};
+use simplified_core::{
+    ElementoPapelera, FormaData, FormaTipo, GrupoData, MaterialTipo, ahora_unix, limpiar_papelera,
+    mallas_forma,
+};
 use std::path::{Path, PathBuf};
 
 /// Versión actual del formato de datos del editor (lo que va en `extras`).
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 1;
+pub const VERSION_PROYECTO: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -27,6 +30,10 @@ pub struct ProjectData {
     pub fill_color: [u8; 4],
     #[serde(default)]
     pub grupos: Vec<GrupoData>,
+    /// Formas y grupos borrados que todavía se pueden recuperar. Se vacía
+    /// automáticamente a las 48 horas.
+    #[serde(default)]
+    pub papelera: Vec<ElementoPapelera>,
     /// Versión del esquema con la que se guardó el proyecto. Los archivos
     /// antiguos no la tienen, así que se leen como versión 0.
     #[serde(default)]
@@ -36,6 +43,43 @@ pub struct ProjectData {
     /// forma parte del archivo.
     #[serde(skip)]
     pub migrado_desde: Option<u32>,
+}
+
+/// Preferencias de la aplicación (no del proyecto). Se guardan en un
+/// `ajustes.json` pequeño junto a los proyectos.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Ajustes {
+    #[serde(default = "confirmar_por_defecto")]
+    pub confirmar_borrado: bool,
+}
+
+fn confirmar_por_defecto() -> bool {
+    true
+}
+
+impl Default for Ajustes {
+    fn default() -> Self {
+        Self {
+            confirmar_borrado: true,
+        }
+    }
+}
+
+/// Lee `ajustes.json`. Si no existe o está roto, devuelve los valores por
+/// defecto (la app nunca se queda sin arrancar por un archivo de ajustes).
+pub fn cargar_ajustes(path: &Path) -> Ajustes {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|texto| serde_json::from_str(&texto).ok())
+        .unwrap_or_default()
+}
+
+pub fn guardar_ajustes(path: &Path, ajustes: &Ajustes) -> Result<(), String> {
+    let texto = serde_json::to_string_pretty(ajustes).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, texto).map_err(|e| e.to_string())
 }
 
 pub fn sanitize_filename(s: &str) -> String {
@@ -508,6 +552,8 @@ pub fn importar_glb(path: &Path) -> Result<ProjectData, String> {
         serde_json::from_value(extras).map_err(|e| format!("Error al leer el proyecto: {}", e))?;
     data.version_proyecto = VERSION_PROYECTO;
     data.migrado_desde = migrado;
+    // Lo que ya cumplió 48 horas en la papelera se descarta al abrir.
+    limpiar_papelera(&mut data.papelera, ahora_unix());
     Ok(data)
 }
 
@@ -549,6 +595,8 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
     obj.entry("fill_color")
         .or_insert(serde_json::json!([128, 128, 128, 255]));
     obj.entry("grupos").or_insert(serde_json::json!([]));
+    // v2 añadió la papelera; los proyectos anteriores no la tienen.
+    obj.entry("papelera").or_insert(serde_json::json!([]));
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -643,6 +691,7 @@ mod tests {
             paleta: [[0, 0, 0, 255]; 8],
             fill_color: [128, 128, 128, 255],
             grupos: Vec::new(),
+            papelera: Vec::new(),
             version_proyecto: VERSION_PROYECTO,
             migrado_desde: None,
         }
@@ -788,6 +837,7 @@ mod tests {
         let obj = extras.as_object_mut().unwrap();
         obj.remove("version_proyecto");
         obj.remove("grupos");
+        obj.remove("papelera");
         let forma = extras["formas"][0].as_object_mut().unwrap();
         for campo in [
             "segmentos",
@@ -840,6 +890,70 @@ mod tests {
         assert!(!data.formas[0].oculta);
         assert_eq!(data.formas[0].grupo, None);
         assert!(data.grupos.is_empty());
+        assert!(data.papelera.is_empty());
+    }
+
+    #[test]
+    fn migra_un_proyecto_v1_a_la_papelera_vacia() {
+        let proyecto = proyecto_de_prueba();
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(1);
+        extras.as_object_mut().unwrap().remove("papelera");
+
+        let path = ruta("v1.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v1 debe migrar");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, Some(1));
+        assert!(data.papelera.is_empty());
+    }
+
+    #[test]
+    fn la_papelera_expirada_no_sobrevive_al_abrir() {
+        use simplified_core::{ElementoPapelera, FormaPapelera, SEGUNDOS_PAPELERA, ahora_unix};
+
+        let mut proyecto = proyecto_de_prueba();
+        let ahora = ahora_unix();
+        proyecto.papelera = vec![
+            ElementoPapelera::Forma(FormaPapelera {
+                forma: FormaData::new(FormaTipo::Cubo, 8, "caducada".into()),
+                eliminada: ahora.saturating_sub(SEGUNDOS_PAPELERA + 10),
+            }),
+            ElementoPapelera::Forma(FormaPapelera {
+                forma: FormaData::new(FormaTipo::Cubo, 8, "reciente".into()),
+                eliminada: ahora,
+            }),
+        ];
+
+        let path = ruta("papelera.glb");
+        exportar_glb(&proyecto, &path).unwrap();
+        let data = importar_glb(&path).unwrap();
+        assert_eq!(data.papelera.len(), 1);
+        assert_eq!(data.papelera[0].nombre(), "reciente");
+    }
+
+    #[test]
+    fn los_ajustes_se_leen_y_se_guardan() {
+        let path = ruta("ajustes.json");
+        let _ = std::fs::remove_file(&path);
+
+        // Sin archivo, se usan los valores por defecto.
+        let por_defecto = cargar_ajustes(&path);
+        assert!(por_defecto.confirmar_borrado);
+
+        let ajustes = Ajustes {
+            confirmar_borrado: false,
+        };
+        guardar_ajustes(&path, &ajustes).unwrap();
+        assert!(!cargar_ajustes(&path).confirmar_borrado);
+
+        // Un archivo roto no impide arrancar: vuelve al valor por defecto.
+        std::fs::write(&path, b"esto no es json").unwrap();
+        assert!(cargar_ajustes(&path).confirmar_borrado);
     }
 
     #[test]
