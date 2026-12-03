@@ -90,6 +90,75 @@ impl SharedState {
         }
     }
 
+    /// Huella barata del documento editable para saber si cambió.
+    ///
+    /// No recorre los píxeles: para eso está `FormaData::revision`, que sube
+    /// cada vez que se pintan. El resto de campos sí se resume aquí.
+    fn huella(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn f32s(v: &[f32], h: &mut impl Hasher) {
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+
+        let mut h = DefaultHasher::new();
+        self.tex_size.hash(&mut h);
+        self.paleta.hash(&mut h);
+        self.fill_color.hash(&mut h);
+        self.formas.len().hash(&mut h);
+        for f in &self.formas {
+            f.nombre.hash(&mut h);
+            (f.tipo as u8).hash(&mut h);
+            f32s(&f.posicion, &mut h);
+            f32s(&f.rotacion, &mut h);
+            f32s(
+                &[
+                    f.cubo_escala,
+                    f.cuboide_ancho,
+                    f.cuboide_alto,
+                    f.cuboide_profundo,
+                    f.esfera_radio,
+                    f.cilindro_radio,
+                    f.cilindro_alto,
+                    f.cono_radio,
+                    f.cono_alto,
+                    f.capsula_ancho,
+                    f.capsula_alto,
+                    f.plano_ancho,
+                    f.plano_alto,
+                    f.pyramid_scale,
+                    f.transparencia,
+                ],
+                &mut h,
+            );
+            f.segmentos.hash(&mut h);
+            for v in &f.shape_vertices {
+                f32s(v, &mut h);
+            }
+            f.shape_faces.hash(&mut h);
+            f.pixeles.len().hash(&mut h);
+            for cara in &f.pixeles {
+                cara.len().hash(&mut h);
+            }
+            (f.material as u8).hash(&mut h);
+            f.bloqueada.hash(&mut h);
+            f.oculta.hash(&mut h);
+            f.grupo.hash(&mut h);
+            f.revision.hash(&mut h);
+        }
+        self.grupos.len().hash(&mut h);
+        for g in &self.grupos {
+            g.nombre.hash(&mut h);
+            f32s(&g.posicion, &mut h);
+            f32s(&g.rotacion, &mut h);
+            f32s(&g.escala, &mut h);
+        }
+        h.finish()
+    }
+
     fn crear_grupo(&mut self) -> usize {
         let n = self.grupos.len() + 1;
         let mut g = GrupoData::new();
@@ -138,6 +207,17 @@ fn hacer_visible_todo(state: &mut SharedState) {
     for forma in &mut state.formas {
         forma.oculta = false;
     }
+}
+
+/// Copia del proyecto lista para guardar: las formas ocultas se exportan
+/// visibles, pero **sin** tocar el estado vivo. Así guardar no ensucia el
+/// historial de deshacer ni cambia lo que el usuario está viendo.
+fn proyecto_para_guardar(state: &SharedState) -> ProjectData {
+    let mut proyecto = state.a_proyecto();
+    for forma in &mut proyecto.formas {
+        forma.oculta = false;
+    }
+    proyecto
 }
 
 fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, path: PathBuf) {
@@ -216,6 +296,11 @@ fn main() {
         btn_last: 0.0,
         lang: Lang::Es,
         borrado_pendiente: None,
+        historial: Vec::new(),
+        historial_pos: 0,
+        huella_vista: 0,
+        cambio_pendiente: false,
+        ultimo_cambio: 0.0,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
@@ -227,6 +312,10 @@ fn main() {
 // ============================================================
 // UI (egui)
 // ============================================================
+/// Cuántas "fotos" del proyecto se guardan para deshacer. Cada foto incluye
+/// los píxeles de todas las formas, así que no conviene hacerlo infinito.
+const LIMITE_HISTORIAL: usize = 50;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Lang {
     Es,
@@ -547,16 +636,148 @@ struct UiApp {
     btn_last: f64,
     lang: Lang,
     borrado_pendiente: Option<BorradoPendiente>,
+    /// Fotos del documento para deshacer/rehacer.
+    historial: Vec<ProjectData>,
+    historial_pos: usize,
+    /// Huella del documento en el frame anterior (para detectar cambios).
+    huella_vista: u64,
+    /// Hay una acción en curso que todavía no se ha cerrado.
+    cambio_pendiente: bool,
+    ultimo_cambio: f64,
 }
 
 impl UiApp {
     fn tx(&self) -> &'static Texts {
         &TEXTS[self.lang as usize]
     }
+
+    /// Olvida el historial (al abrir otro proyecto, por ejemplo). La primera
+    /// foto se toma sola en el siguiente frame con el estado ya cargado.
+    fn reiniciar_historial(&mut self) {
+        self.historial.clear();
+        self.historial_pos = 0;
+        self.cambio_pendiente = false;
+    }
+
+    /// Detecta cambios y cierra una acción cuando el usuario lleva 0,5 s sin
+    /// tocar nada. Así un trazo de pincel entero es un solo paso de deshacer,
+    /// no cientos.
+    fn actualizar_historial(&mut self, now: f64) {
+        let huella = self.state.lock().unwrap().huella();
+
+        if self.historial.is_empty() {
+            let inicial = self.state.lock().unwrap().a_proyecto();
+            self.historial.push(inicial);
+            self.historial_pos = 0;
+            self.huella_vista = huella;
+            self.cambio_pendiente = false;
+            return;
+        }
+
+        if huella != self.huella_vista {
+            self.huella_vista = huella;
+            self.cambio_pendiente = true;
+            self.ultimo_cambio = now;
+        } else if self.cambio_pendiente && now - self.ultimo_cambio >= 0.5 {
+            self.cerrar_accion(huella);
+        }
+    }
+
+    /// Guarda el estado actual como final de la acción en curso.
+    fn cerrar_accion(&mut self, huella: u64) {
+        let foto = self.state.lock().unwrap().a_proyecto();
+        self.historial.truncate(self.historial_pos + 1);
+        self.historial.push(foto);
+        self.historial_pos = self.historial.len() - 1;
+
+        if self.historial.len() > LIMITE_HISTORIAL {
+            let sobra = self.historial.len() - LIMITE_HISTORIAL;
+            self.historial.drain(0..sobra);
+            self.historial_pos = self.historial_pos.saturating_sub(sobra);
+        }
+
+        self.huella_vista = huella;
+        self.cambio_pendiente = false;
+    }
+
+    /// Devuelve al estado guardado en `pos`.
+    fn restaurar(&mut self, pos: usize) {
+        let foto = self.historial[pos].clone();
+        let n_grupos = foto.grupos.len();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.formas = foto.formas;
+            st.forma_activa = foto.forma_activa.min(st.formas.len().saturating_sub(1));
+            st.tex_size = foto.tex_size;
+            st.paleta = foto.paleta;
+            st.fill_color = foto.fill_color;
+            st.grupos = foto.grupos;
+            st.shape_dirty = true;
+            st.res_dirty = true;
+            st.dirty = true;
+        }
+        self.grupo_activo = self.grupo_activo.min(n_grupos.saturating_sub(1));
+        self.huella_vista = self.state.lock().unwrap().huella();
+        self.cambio_pendiente = false;
+    }
+
+    fn deshacer(&mut self) {
+        if self.historial.is_empty() {
+            return;
+        }
+        // Si hay una acción a medias, primero la cerramos para no perderla.
+        if self.cambio_pendiente {
+            let huella = self.state.lock().unwrap().huella();
+            self.cerrar_accion(huella);
+        }
+        if self.historial_pos == 0 {
+            return;
+        }
+        self.historial_pos -= 1;
+        self.restaurar(self.historial_pos);
+    }
+
+    fn rehacer(&mut self) {
+        if self.historial.is_empty() {
+            return;
+        }
+        // Una edición nueva invalida la rama de rehacer.
+        if self.cambio_pendiente {
+            let huella = self.state.lock().unwrap().huella();
+            self.cerrar_accion(huella);
+            return;
+        }
+        if self.historial_pos + 1 >= self.historial.len() {
+            return;
+        }
+        self.historial_pos += 1;
+        self.restaurar(self.historial_pos);
+    }
 }
 
 impl eframe::App for UiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Atajos: Ctrl+Z deshace; Ctrl+X, Ctrl+Y o Ctrl+Shift+Z rehacen. Se
+        // acepta Ctrl+X porque lo pidió el usuario, aunque lo habitual es
+        // Ctrl+Y (Ctrl+X suele ser "cortar"). Se ignoran mientras un campo de
+        // texto tiene el foco, para no pisar su propio deshacer interno.
+        let (pedir_deshacer, pedir_rehacer) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            (
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                cmd && (i.key_pressed(egui::Key::Y)
+                    || i.key_pressed(egui::Key::X)
+                    || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+            )
+        });
+        if !ctx.wants_keyboard_input() {
+            if pedir_deshacer {
+                self.deshacer();
+            } else if pedir_rehacer {
+                self.rehacer();
+            }
+        }
+
         // Autosave: si hay un proyecto ya guardado y hubo cambios, se guarda
         // solo tras un pequeño retraso de "debounce" para no escribir seguido
         let now = ctx.input(|i| i.time);
@@ -572,12 +793,10 @@ impl eframe::App for UiApp {
                 && !st.dirty
                 && now - self.autosave_start >= 1.5
                 && let Some(path) = st.project_path.clone()
+                && exportar_glb(&proyecto_para_guardar(&st), &path).is_ok()
             {
-                hacer_visible_todo(&mut st);
-                if exportar_glb(&st.a_proyecto(), &path).is_ok() {
-                    self.autosave_pend = false;
-                    st.mensaje = "Autoguardado".to_string();
-                }
+                self.autosave_pend = false;
+                st.mensaje = "Autoguardado".to_string();
             }
         }
 
@@ -703,6 +922,7 @@ impl eframe::App for UiApp {
                 self.borrado_pendiente = None;
             }
         }
+        self.actualizar_historial(now);
         ctx.request_repaint();
     }
 }
@@ -1751,8 +1971,7 @@ impl UiApp {
                         state.project_name.trim().to_string()
                     };
                     let path = proyectos_dir().join(format!("{}.glb", sanitize_filename(&nombre)));
-                    hacer_visible_todo(state);
-                    match exportar_glb(&state.a_proyecto(), &path) {
+                    match exportar_glb(&proyecto_para_guardar(state), &path) {
                         Ok(msg) => state.mensaje = msg,
                         Err(e) => state.mensaje = format!("Error: {}", e),
                     }
@@ -1761,8 +1980,7 @@ impl UiApp {
                 }
                 if ui.button(self.tx().guardar_cambios).clicked() {
                     if let Some(path) = state.project_path.clone() {
-                        hacer_visible_todo(state);
-                        match exportar_glb(&state.a_proyecto(), &path) {
+                        match exportar_glb(&proyecto_para_guardar(state), &path) {
                             Ok(msg) => state.mensaje = msg,
                             Err(e) => state.mensaje = format!("Error: {}", e),
                         }
@@ -1806,6 +2024,7 @@ impl UiApp {
                                         state.mensaje =
                                             format!("Proyecto cargado: {}", path.display());
                                         aplicar_proyecto(state, data, nombre, path);
+                                        self.reiniciar_historial();
                                     }
                                     Err(e) => state.mensaje = e,
                                 }
@@ -2028,6 +2247,90 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_de_prueba() -> UiApp {
+        UiApp {
+            state: Arc::new(Mutex::new(SharedState::new(8, [[0, 0, 0, 255]; 8]))),
+            show_color_picker: false,
+            picker_color: [0, 0, 0],
+            custom_colors: Vec::new(),
+            tab: 0,
+            subtab: 0,
+            grupo_activo: 0,
+            autosave_pend: false,
+            autosave_start: 0.0,
+            prev_dirty: false,
+            autosave_activo: false,
+            editing_paleta: None,
+            show_fill_picker: false,
+            proyectos: Vec::new(),
+            btn_start: 0.0,
+            btn_last: 0.0,
+            lang: Lang::Es,
+            borrado_pendiente: None,
+            historial: Vec::new(),
+            historial_pos: 0,
+            huella_vista: 0,
+            cambio_pendiente: false,
+            ultimo_cambio: 0.0,
+        }
+    }
+
+    #[test]
+    fn deshacer_y_rehacer_recuperan_posicion_y_pixeles() {
+        let mut app = app_de_prueba();
+        app.actualizar_historial(0.0); // foto inicial
+        {
+            let mut st = app.state.lock().unwrap();
+            st.formas[0].posicion[0] = 5.0;
+            st.formas[0].pixeles[0][0] = 99;
+            st.marcar_pixeles();
+        }
+        app.actualizar_historial(1.0); // detecta el cambio
+        app.actualizar_historial(1.6); // cierra la acción
+        assert_eq!(app.historial.len(), 2);
+
+        app.deshacer();
+        {
+            let st = app.state.lock().unwrap();
+            assert_eq!(st.formas[0].posicion[0], 0.0);
+            assert_eq!(st.formas[0].pixeles[0][0], 128);
+        }
+
+        app.rehacer();
+        {
+            let st = app.state.lock().unwrap();
+            assert_eq!(st.formas[0].posicion[0], 5.0);
+            assert_eq!(st.formas[0].pixeles[0][0], 99);
+        }
+    }
+
+    #[test]
+    fn deshacer_cierra_la_accion_pendiente() {
+        let mut app = app_de_prueba();
+        app.actualizar_historial(0.0);
+        app.state.lock().unwrap().formas[0].posicion[0] = 3.0;
+        app.actualizar_historial(0.1); // aún no han pasado 0,5 s
+
+        app.deshacer(); // debe cerrarla y volver al estado inicial
+        assert_eq!(app.state.lock().unwrap().formas[0].posicion[0], 0.0);
+
+        app.rehacer();
+        assert_eq!(app.state.lock().unwrap().formas[0].posicion[0], 3.0);
+    }
+
+    #[test]
+    fn guardar_no_cambia_la_visibilidad_en_vivo() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        state.formas[0].oculta = true;
+
+        let proyecto = proyecto_para_guardar(&state);
+        assert!(!proyecto.formas[0].oculta, "el archivo se guarda visible");
+        assert!(
+            state.formas[0].oculta,
+            "pero la app sigue ocultando la forma"
+        );
+    }
 
     #[test]
     fn pintar_sube_la_revision_de_la_forma_activa() {

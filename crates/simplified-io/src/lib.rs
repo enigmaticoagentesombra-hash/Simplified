@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma};
 use std::path::Path;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
     pub formas: Vec<FormaData>,
     pub forma_activa: usize,

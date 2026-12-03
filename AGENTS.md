@@ -48,6 +48,11 @@ Reglas del workspace:
 - Q/E: rotar Y | R/T: rotar X | Y/U: rotar Z
 - +/-: escalar
 
+## Atajos de edición
+- Ctrl+Z: deshacer
+- Ctrl+X (también Ctrl+Y y Ctrl+Shift+Z): rehacer. Se acepta Ctrl+X porque se pidió así, aunque en otros programas suele ser "cortar"
+- Los atajos se ignoran mientras hay un campo de texto con el foco (ahí Ctrl+Z deshace el texto)
+
 ## UI - Pestaña Lienzo
 - Selector de cara: Cubo/Cuboide (6), Pirámide (5), Cilindro (6 = tapa, base, 4 lados), Cono (5 = base, 4 lados); Esfera, Cápsula y Plano tienen 1 cara pintable
 - Lienzo de pintura con coordenadas del píxel bajo el mouse
@@ -219,3 +224,14 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - **Autoguardado**: añadir, copiar y borrar formas (y borrar grupos) ahora marcan `dirty`, así que también disparan el autoguardado; antes solo marcaban `shape_dirty` y esos cambios no se guardaban solos.
 - Tests nuevos: `la_revision_es_interna_y_no_se_guarda` (core) y `pintar_sube_la_revision_de_la_forma_activa` (app). Total **20 tests** (6 core + 4 geometry + 5 io + 3 render + 2 app).
 - Pendiente conocido y prioritario: `simplified_proyectos/mi_proyecto.glb` sigue sin poder abrirse (error `missing field segmentos`); se arreglará con el sistema de versión + migración de proyectos.
+
+## Deshacer / rehacer
+- Implementado con **fotos completas** del documento (`ProjectData` clonado), no con diferencias por acción. Es lo más simple y lo más difícil de romper; el límite es `LIMITE_HISTORIAL = 50` fotos.
+- Estado en `UiApp`: `historial: Vec<ProjectData>`, `historial_pos`, `huella_vista`, `cambio_pendiente`, `ultimo_cambio`. Los snapshots incluyen formas (con píxeles), grupos, paleta, color de relleno, resolución y forma activa; **no** incluyen el nombre del proyecto ni la ruta.
+- Cambios detectados con `SharedState::huella()`, un hash barato de todos los campos editables. Para los píxeles no recorre la imagen: usa `FormaData::revision`, que sube al pintar/rellenar. Regla: cualquier código nuevo que toque píxeles debe llamar a `marcar_pixeles()` (o subir la revisión) para que el historial y el visor lo noten.
+- Las acciones se agrupan por tiempo: `actualizar_historial(now)` cierra la acción cuando pasan **0,5 s sin cambios**. Así un trazo de pincel o un arrastre de slider es **un solo** paso de deshacer, no cientos de pasos por frame.
+- `deshacer()` cierra primero la acción pendiente y luego retrocede; `rehacer()` hace lo mismo (una edición nueva invalida la rama de rehacer). `restaurar()` aplica el snapshot, marca `shape_dirty` + `res_dirty` (para que el visor reconstruya mallas y texturas) y ajusta `grupo_activo`.
+- Abrir un proyecto llama a `reiniciar_historial()`: el estado cargado pasa a ser la foto inicial.
+- Guardar ya **no** llama a `hacer_visible_todo` sobre el estado vivo. `proyecto_para_guardar(&state)` clona el proyecto y pone `oculta = false` solo en la copia; así guardar/autoguardar no cambia lo que se ve ni ensucia el historial. `hacer_visible_todo` queda solo para `aplicar_proyecto`.
+- Tests: `deshacer_y_rehacer_recuperan_posicion_y_pixeles`, `deshacer_cierra_la_accion_pendiente` y `guardar_no_cambia_la_visibilidad_en_vivo`. Total **23 tests** (6 core + 4 geometry + 5 io + 3 render + 5 app).
+- Limitación conocida: las fotos completas ocupan memoria (cada una incluye todos los píxeles); con proyectos muy grandes y 50 pasos puede notarse. Si hiciera falta, se puede bajar el límite o pasar a diferencias por acción más adelante.
