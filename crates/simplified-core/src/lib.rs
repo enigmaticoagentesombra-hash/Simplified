@@ -227,6 +227,12 @@ pub struct FormaData {
     pub bloqueada: bool,
     #[serde(default)]
     pub oculta: bool,
+    /// Número de versión de los píxeles de esta forma. No se guarda en el
+    /// archivo: solo sirve para que el visor sepa si la textura de la GPU está
+    /// al día. Sube cada vez que se pinta o se rellena una cara, así que no
+    /// importa en qué orden cambien la forma activa la interfaz y el visor.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 impl FormaData {
@@ -262,6 +268,7 @@ impl FormaData {
             transparencia: 0.0,
             bloqueada: false,
             oculta: false,
+            revision: 0,
             pixeles,
         }
     }
@@ -442,6 +449,19 @@ mod tests {
         let (vertices, caras) = default_shape_data(FormaTipo::Cubo);
         assert_eq!(vertices.len(), 8);
         assert_eq!(caras.len(), 6);
+    }
+
+    #[test]
+    fn la_revision_es_interna_y_no_se_guarda() {
+        let mut f = FormaData::new(FormaTipo::Cubo, 8, "cubo".into());
+        f.revision = 42;
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(
+            !json.contains("revision"),
+            "la revisión no debe viajar en el archivo: {json}"
+        );
+        let copia: FormaData = serde_json::from_str(&json).unwrap();
+        assert_eq!(copia.revision, 0);
     }
 
     #[test]

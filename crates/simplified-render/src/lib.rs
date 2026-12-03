@@ -29,6 +29,9 @@ pub struct ShapeGroup {
     pub group: SceneNode,
     pub nodes: Vec<SceneNode>,
     pub textures: Vec<Rc<Texture>>,
+    /// Versión de los píxeles que hay ahora mismo en estas texturas de la GPU.
+    /// Se compara con `FormaData::revision` para saber si hay que subirlos.
+    pub revision: u64,
 }
 
 /// Nombre único para cada textura que se registra en kiss3d.
@@ -235,6 +238,7 @@ pub fn rebuild_shapes(
             group,
             nodes,
             textures,
+            revision: forma.revision,
         });
     }
     (groups, grupo_nodes)

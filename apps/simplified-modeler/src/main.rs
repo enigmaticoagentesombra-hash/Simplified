@@ -78,6 +78,18 @@ impl SharedState {
         &self.formas[self.forma_activa]
     }
 
+    /// Avisa de que los píxeles de la forma activa cambiaron.
+    ///
+    /// Sube su `revision` para que el visor sepa que la textura de la GPU se
+    /// quedó atrás, y marca el proyecto como modificado para el autoguardado.
+    fn marcar_pixeles(&mut self) {
+        self.dirty = true;
+        let a = self.forma_activa;
+        if let Some(f) = self.formas.get_mut(a) {
+            f.revision = f.revision.wrapping_add(1);
+        }
+    }
+
     fn crear_grupo(&mut self) -> usize {
         let n = self.grupos.len() + 1;
         let mut g = GrupoData::new();
@@ -203,6 +215,7 @@ fn main() {
         btn_start: 0.0,
         btn_last: 0.0,
         lang: Lang::Es,
+        borrado_pendiente: None,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
@@ -219,6 +232,13 @@ enum Lang {
     Es,
     En,
     Fr,
+}
+
+/// Qué se está a punto de borrar, mientras el usuario confirma.
+#[derive(Clone, Copy, PartialEq)]
+enum BorradoPendiente {
+    Forma(usize),
+    Grupo(usize),
 }
 
 struct Texts {
@@ -286,6 +306,11 @@ struct Texts {
     proyectos_guardados: &'static str,
     ninguno: &'static str,
     autoguardado: &'static str,
+    idioma: &'static str,
+    confirmar_borrado: &'static str,
+    seguro_borrar: &'static str,
+    borrar: &'static str,
+    cancelar: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -354,6 +379,11 @@ const TEXTS: [Texts; 3] = [
         proyectos_guardados: "Proyectos guardados:",
         ninguno: "(ninguno)",
         autoguardado: "Autoguardado:",
+        idioma: "Idioma:",
+        confirmar_borrado: "Confirmar borrado",
+        seguro_borrar: "¿Seguro que quieres borrar «{}»?",
+        borrar: "Borrar",
+        cancelar: "Cancelar",
     },
     Texts {
         lienzo: "Canvas",
@@ -420,6 +450,11 @@ const TEXTS: [Texts; 3] = [
         proyectos_guardados: "Saved projects:",
         ninguno: "(none)",
         autoguardado: "Autosave:",
+        idioma: "Language:",
+        confirmar_borrado: "Confirm deletion",
+        seguro_borrar: "Delete «{}»?",
+        borrar: "Delete",
+        cancelar: "Cancel",
     },
     Texts {
         lienzo: "Toile",
@@ -486,6 +521,11 @@ const TEXTS: [Texts; 3] = [
         proyectos_guardados: "Projets sauvegardés:",
         ninguno: "(aucun)",
         autoguardado: "Autosave :",
+        idioma: "Langue :",
+        confirmar_borrado: "Confirmer la suppression",
+        seguro_borrar: "Supprimer «{}» ?",
+        borrar: "Supprimer",
+        cancelar: "Annuler",
     },
 ];
 struct UiApp {
@@ -506,6 +546,7 @@ struct UiApp {
     btn_start: f64,
     btn_last: f64,
     lang: Lang,
+    borrado_pendiente: Option<BorradoPendiente>,
 }
 
 impl UiApp {
@@ -596,6 +637,72 @@ impl eframe::App for UiApp {
                 _ => {}
             }
         });
+
+        // Confirmación antes de borrar: evita perder una forma o un grupo
+        // por un clic accidental.
+        if let Some(pendiente) = self.borrado_pendiente {
+            let nombre = {
+                let st = self.state.lock().unwrap();
+                match pendiente {
+                    BorradoPendiente::Forma(i) => st
+                        .formas
+                        .get(i)
+                        .map(|f| f.nombre.clone())
+                        .unwrap_or_default(),
+                    BorradoPendiente::Grupo(i) => st
+                        .grupos
+                        .get(i)
+                        .map(|g| g.nombre.clone())
+                        .unwrap_or_default(),
+                }
+            };
+            let mut confirmar = false;
+            let mut cancelar = false;
+            egui::Window::new(self.tx().confirmar_borrado)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(self.tx().seguro_borrar.replace("{}", &nombre));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tx().borrar).clicked() {
+                            confirmar = true;
+                        }
+                        if ui.button(self.tx().cancelar).clicked() {
+                            cancelar = true;
+                        }
+                    });
+                });
+
+            if confirmar {
+                let mut st = self.state.lock().unwrap();
+                match pendiente {
+                    BorradoPendiente::Forma(i) if i < st.formas.len() && st.formas.len() > 1 => {
+                        if i < st.forma_activa {
+                            st.forma_activa -= 1;
+                        } else if i == st.forma_activa {
+                            st.forma_activa =
+                                st.forma_activa.min(st.formas.len().saturating_sub(2));
+                        }
+                        st.formas.remove(i);
+                        st.shape_dirty = true;
+                        st.dirty = true;
+                    }
+                    BorradoPendiente::Grupo(i) if i < st.grupos.len() => {
+                        st.borrar_grupo(i);
+                        if i < self.grupo_activo {
+                            self.grupo_activo -= 1;
+                        }
+                        st.shape_dirty = true;
+                        st.dirty = true;
+                    }
+                    _ => {}
+                }
+                self.borrado_pendiente = None;
+            } else if cancelar {
+                self.borrado_pendiente = None;
+            }
+        }
         ctx.request_repaint();
     }
 }
@@ -747,7 +854,7 @@ impl UiApp {
                                 state.formas[a].pixeles[cs][i..i + 4].copy_from_slice(&color);
                             }
                         }
-                        state.dirty = true;
+                        state.marcar_pixeles();
                     }
 
                     if resp.secondary_clicked() {
@@ -862,7 +969,7 @@ impl UiApp {
                     for px in state.formas[a].pixeles[cs].chunks_exact_mut(4) {
                         px.copy_from_slice(&c);
                     }
-                    state.dirty = true;
+                    state.marcar_pixeles();
                 }
                 if ui
                     .add_enabled(!bloqueada, egui::Button::new(self.tx().llenar_todo))
@@ -874,7 +981,7 @@ impl UiApp {
                             px.copy_from_slice(&c);
                         }
                     }
-                    state.dirty = true;
+                    state.marcar_pixeles();
                 }
             });
 
@@ -944,18 +1051,12 @@ impl UiApp {
                         state.formas.insert(i + 1, f);
                         state.forma_activa = i + 1;
                         state.shape_dirty = true;
+                        state.dirty = true;
                     }
                 });
             }
             if let Some(i) = borrar {
-                if i < state.forma_activa {
-                    state.forma_activa -= 1;
-                } else if i == state.forma_activa {
-                    state.forma_activa =
-                        state.forma_activa.min(state.formas.len().saturating_sub(2));
-                }
-                state.formas.remove(i);
-                state.shape_dirty = true;
+                self.borrado_pendiente = Some(BorradoPendiente::Forma(i));
             }
 
             // Add button at bottom, with dropdown
@@ -972,6 +1073,7 @@ impl UiApp {
                             state.formas.push(f);
                             state.forma_activa = state.formas.len() - 1;
                             state.shape_dirty = true;
+                            state.dirty = true;
                         }
                         if ui.button(self.tx().cubo).clicked() {
                             add_forma(state, FormaTipo::Cubo);
@@ -1278,12 +1380,7 @@ impl UiApp {
                 });
             }
             if let Some(i) = borrar {
-                state.borrar_grupo(i);
-                if i < self.grupo_activo {
-                    self.grupo_activo -= 1;
-                }
-                state.shape_dirty = true;
-                state.dirty = true;
+                self.borrado_pendiente = Some(BorradoPendiente::Grupo(i));
             }
             if ui.button(self.tx().nuevo_grupo).clicked() {
                 self.grupo_activo = state.crear_grupo();
@@ -1612,7 +1709,7 @@ impl UiApp {
             }
 
             ui.separator();
-            ui.label("Language:");
+            ui.label(self.tx().idioma);
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(self.lang == Lang::Es, "Español")
@@ -1834,27 +1931,40 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
                     sg.nodes[j].set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
                     sg.textures.push(tex);
                 }
+                // Las texturas se acaban de crear con los píxeles actuales.
+                sg.revision = f.revision;
             }
             state_.res_dirty = false;
         }
 
-        // Pintar: se sube la imagen de la forma activa a su textura ya creada
-        // (todas las formas tienen textura, sea cual sea su tipo).
-        let a = state_.forma_activa;
-        if state_.dirty && a < shape_groups.len() {
-            let f = &state_.formas[a];
-            let sg = &mut shape_groups[a];
+        // Pintar: se suben las imágenes de TODAS las formas cuya versión de
+        // píxeles no coincida con la que hay en la GPU. Usar la revisión de
+        // cada forma (y no solo la activa) evita que un cambio de forma en el
+        // mismo frame suba los píxeles de una a la textura de otra.
+        for (i, sg) in shape_groups.iter_mut().enumerate() {
+            let Some(f) = state_.formas.get(i) else {
+                continue;
+            };
+            if sg.revision == f.revision {
+                continue;
+            }
             for j in 0..sg.textures.len() {
                 let idx = j.min(f.pixeles.len() - 1);
                 subir_textura(&sg.textures[j], &f.pixeles[idx], state_.tex_size);
             }
-            state_.dirty = false;
+            sg.revision = f.revision;
         }
+        // El autoguardado usa `dirty` como "hay cambios recientes"; se limpia
+        // aquí, igual que antes, para que su temporizador pueda avanzar.
+        state_.dirty = false;
 
         // Highlight active shape (cyan edges) and selected face (white edges)
+        let a = state_.forma_activa;
         for (i, sg) in shape_groups.iter_mut().enumerate() {
+            let Some(f) = state_.formas.get(i) else {
+                continue;
+            };
             let is_active = i == a;
-            let f = &state_.formas[i];
             for (j, node) in sg.nodes.iter_mut().enumerate() {
                 let color = if is_active && j == f.cara_sel {
                     na::Point3::new(1.0, 1.0, 1.0) // white = selected face
@@ -1918,6 +2028,15 @@ fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pintar_sube_la_revision_de_la_forma_activa() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let antes = state.formas[0].revision;
+        state.marcar_pixeles();
+        assert_eq!(state.formas[0].revision, antes + 1);
+        assert!(state.dirty);
+    }
 
     #[test]
     fn proyecto_se_abre_todo_visible() {
