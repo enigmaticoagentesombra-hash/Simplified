@@ -19,9 +19,12 @@
 //! ambos comparten el estado con `Arc<Mutex<SharedState>>`.
 
 use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, redimensionar_pixeles};
-use simplified_io::{ProjectData, exportar_glb, importar_glb, sanitize_filename};
+use simplified_io::{
+    ProjectData, VERSION_PROYECTO, copia_de_seguridad, exportar_glb, importar_glb,
+    sanitize_filename,
+};
 use simplified_render::{ShapeGroup, agregar_cielo, crear_textura, rebuild_shapes, subir_textura};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 struct SharedState {
@@ -39,6 +42,10 @@ struct SharedState {
     project_path: Option<PathBuf>,
     shape_dirty: bool,
     grupos: Vec<GrupoData>,
+    /// El proyecto se abrió de una versión antigua y todavía no se ha
+    /// sobrescrito con el formato nuevo. La primera vez que se guarde se
+    /// creará una copia `.glb.bak` del original.
+    migrado_sin_convertir: bool,
 }
 
 impl SharedState {
@@ -59,6 +66,7 @@ impl SharedState {
             project_path: None,
             shape_dirty: true,
             grupos: Vec::new(),
+            migrado_sin_convertir: false,
         }
     }
 
@@ -71,6 +79,8 @@ impl SharedState {
             paleta: self.paleta,
             fill_color: self.fill_color,
             grupos: self.grupos.clone(),
+            version_proyecto: VERSION_PROYECTO,
+            migrado_desde: None,
         }
     }
 
@@ -220,7 +230,21 @@ fn proyecto_para_guardar(state: &SharedState) -> ProjectData {
     proyecto
 }
 
+/// Guarda el proyecto en `path`.
+///
+/// Si el proyecto se abrió de una versión antigua, antes de sobrescribirlo
+/// crea una copia `<archivo>.bak` (solo la primera vez). Así el archivo
+/// original queda a salvo aunque la migración no sea perfecta.
+fn guardar_proyecto(state: &mut SharedState, path: &Path) -> Result<String, String> {
+    if state.migrado_sin_convertir {
+        copia_de_seguridad(path)?;
+        state.migrado_sin_convertir = false;
+    }
+    exportar_glb(&proyecto_para_guardar(state), path)
+}
+
 fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, path: PathBuf) {
+    let migrado = data.migrado_desde.is_some();
     state.formas = data.formas;
     state.forma_activa = data.forma_activa.min(state.formas.len().saturating_sub(1));
     state.tex_size = data.tex_size;
@@ -230,8 +254,13 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     state.project_name = nombre;
     state.project_path = Some(path);
     state.shape_dirty = true;
-    state.dirty = true;
     state.res_dirty = true;
+    state.migrado_sin_convertir = migrado;
+    // Abrir no es editar: no marcamos `dirty` para que el autoguardado no
+    // reescriba el archivo recién abierto sin que el usuario toque nada. La
+    // escena se reconstruye igual porque `shape_dirty` y `res_dirty` siguen
+    // activos.
+    state.dirty = false;
     // Un proyecto se abre siempre con todo visible, aunque el archivo guardado
     // tuviera formas ocultas.
     hacer_visible_todo(state);
@@ -793,7 +822,7 @@ impl eframe::App for UiApp {
                 && !st.dirty
                 && now - self.autosave_start >= 1.5
                 && let Some(path) = st.project_path.clone()
-                && exportar_glb(&proyecto_para_guardar(&st), &path).is_ok()
+                && guardar_proyecto(&mut st, &path).is_ok()
             {
                 self.autosave_pend = false;
                 st.mensaje = "Autoguardado".to_string();
@@ -1971,7 +2000,7 @@ impl UiApp {
                         state.project_name.trim().to_string()
                     };
                     let path = proyectos_dir().join(format!("{}.glb", sanitize_filename(&nombre)));
-                    match exportar_glb(&proyecto_para_guardar(state), &path) {
+                    match guardar_proyecto(state, &path) {
                         Ok(msg) => state.mensaje = msg,
                         Err(e) => state.mensaje = format!("Error: {}", e),
                     }
@@ -1980,7 +2009,7 @@ impl UiApp {
                 }
                 if ui.button(self.tx().guardar_cambios).clicked() {
                     if let Some(path) = state.project_path.clone() {
-                        match exportar_glb(&proyecto_para_guardar(state), &path) {
+                        match guardar_proyecto(state, &path) {
                             Ok(msg) => state.mensaje = msg,
                             Err(e) => state.mensaje = format!("Error: {}", e),
                         }
@@ -2021,8 +2050,15 @@ impl UiApp {
                                 match importar_glb(&path) {
                                     Ok(data) => {
                                         let nombre = nombre.clone();
-                                        state.mensaje =
-                                            format!("Proyecto cargado: {}", path.display());
+                                        state.mensaje = if data.migrado_desde.is_some() {
+                                            format!(
+                                                "Proyecto cargado y migrado: {}. Antes de \
+                                                 sobrescribirlo se guardará una copia .bak.",
+                                                path.display()
+                                            )
+                                        } else {
+                                            format!("Proyecto cargado: {}", path.display())
+                                        };
                                         aplicar_proyecto(state, data, nombre, path);
                                         self.reiniciar_historial();
                                     }

@@ -10,7 +10,13 @@
 
 use serde::{Deserialize, Serialize};
 use simplified_core::{FormaData, FormaTipo, GrupoData, MaterialTipo, mallas_forma};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Versión actual del formato de datos del editor (lo que va en `extras`).
+///
+/// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
+/// subir este número y añadir el paso correspondiente en `migrar_extras`.
+pub const VERSION_PROYECTO: u32 = 1;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -21,6 +27,15 @@ pub struct ProjectData {
     pub fill_color: [u8; 4],
     #[serde(default)]
     pub grupos: Vec<GrupoData>,
+    /// Versión del esquema con la que se guardó el proyecto. Los archivos
+    /// antiguos no la tienen, así que se leen como versión 0.
+    #[serde(default)]
+    pub version_proyecto: u32,
+    /// Versión antigua de la que se migró este proyecto al abrirlo. Solo se
+    /// usa para hacer una copia `.bak` antes de sobrescribir el original; no
+    /// forma parte del archivo.
+    #[serde(skip)]
+    pub migrado_desde: Option<u32>,
 }
 
 pub fn sanitize_filename(s: &str) -> String {
@@ -414,7 +429,7 @@ pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, Strin
         scene_nodes.push(node_idx);
     }
 
-    let root = serde_json::json!({
+    let mut root = serde_json::json!({
         "asset": { "version": "2.0", "generator": "Simplified 3D 0.2.0" },
         "scene": 0,
         "scenes": [{ "nodes": scene_nodes }],
@@ -434,6 +449,9 @@ pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, Strin
         "buffers": [{ "byteLength": buffer.len() }],
         "extras": proyecto,
     });
+    // Sella siempre la versión actual, aunque quien llame a `exportar_glb`
+    // haya construido el `ProjectData` a mano y se haya olvidado de ponerla.
+    root["extras"]["version_proyecto"] = serde_json::json!(VERSION_PROYECTO);
 
     let json_str = serde_json::to_string(&root).map_err(|e| e.to_string())?;
     let json_len = align4(json_str.len());
@@ -481,10 +499,135 @@ pub fn importar_glb(path: &Path) -> Result<ProjectData, String> {
         offset += len;
     }
     let root: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
-    let extras = root
+    let mut extras = root
         .get("extras")
+        .cloned()
         .ok_or_else(|| "No es un proyecto de Simplified 3D (falta extras)".to_string())?;
-    serde_json::from_value(extras.clone()).map_err(|e| format!("Error al leer el proyecto: {}", e))
+    let migrado = migrar_extras(&mut extras)?;
+    let mut data: ProjectData =
+        serde_json::from_value(extras).map_err(|e| format!("Error al leer el proyecto: {}", e))?;
+    data.version_proyecto = VERSION_PROYECTO;
+    data.migrado_desde = migrado;
+    Ok(data)
+}
+
+/// Adapta el bloque `extras` de un archivo antiguo al esquema actual.
+///
+/// Devuelve la versión de origen si hubo que migrar, o `None` si el archivo
+/// ya estaba al día. Se trabaja sobre el JSON en crudo (antes de convertirlo a
+/// `ProjectData`) porque los nombres de los campos pueden haber cambiado.
+fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> {
+    let obj = extras
+        .as_object_mut()
+        .ok_or_else(|| "El proyecto no tiene datos válidos (extras no es un objeto)".to_string())?;
+
+    let version_cruda = obj
+        .get("version_proyecto")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    if version_cruda > VERSION_PROYECTO as u64 {
+        return Err(format!(
+            "Este proyecto se guardó con una versión más nueva de Simplified ({}); \
+             esta versión entiende hasta la {}. Actualiza el programa para abrirlo.",
+            version_cruda, VERSION_PROYECTO
+        ));
+    }
+    let version = version_cruda as u32;
+    if version == VERSION_PROYECTO {
+        return Ok(None);
+    }
+    if !obj.get("formas").is_some_and(|v| v.is_array()) {
+        return Err("El proyecto no contiene formas; no parece un proyecto de Simplified".into());
+    }
+
+    // Campos de nivel superior que las versiones antiguas podían no guardar.
+    obj.entry("forma_activa").or_insert(serde_json::json!(0));
+    obj.entry("tex_size").or_insert(serde_json::json!(8));
+    obj.entry("paleta")
+        .or_insert(serde_json::to_value([[0u8, 0, 0, 255]; 8]).map_err(|e| e.to_string())?);
+    obj.entry("fill_color")
+        .or_insert(serde_json::json!([128, 128, 128, 255]));
+    obj.entry("grupos").or_insert(serde_json::json!([]));
+    let tex_size = obj
+        .get("tex_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 1024) as usize;
+    // Guarda el valor ya corregido: un `tex_size` de 0 o absurdo rompería las
+    // texturas al abrir el proyecto.
+    obj.insert("tex_size".into(), serde_json::json!(tex_size));
+
+    let formas = obj
+        .get_mut("formas")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| "El proyecto no contiene formas válidas".to_string())?;
+
+    for forma in formas.iter_mut() {
+        let forma_obj = forma
+            .as_object_mut()
+            .ok_or_else(|| "Una de las formas del proyecto no es válida".to_string())?;
+
+        // La versión 0 llamaba `esfera_segmentos` a lo que hoy es `segmentos`.
+        if let Some(valor) = forma_obj.remove("esfera_segmentos") {
+            forma_obj.entry("segmentos").or_insert(valor);
+        }
+
+        // El resto de campos nuevos se rellenan con los valores por defecto
+        // de una forma recién creada, para no duplicar números aquí.
+        let tipo: FormaTipo = forma_obj
+            .get("tipo")
+            .cloned()
+            .ok_or_else(|| "Una de las formas no tiene tipo".to_string())
+            .and_then(|v| {
+                serde_json::from_value(v)
+                    .map_err(|_| "Una de las formas tiene un tipo desconocido".to_string())
+            })?;
+        let nombre = forma_obj
+            .get("nombre")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Forma")
+            .to_string();
+        let base = FormaData::new(tipo, tex_size, nombre);
+        let base = serde_json::to_value(&base).map_err(|e| e.to_string())?;
+        let base = base
+            .as_object()
+            .ok_or_else(|| "No se pudieron calcular los valores por defecto".to_string())?;
+        for (clave, valor) in base {
+            if !forma_obj.contains_key(clave) {
+                forma_obj.insert(clave.clone(), valor.clone());
+            }
+        }
+    }
+
+    obj.insert(
+        "version_proyecto".into(),
+        serde_json::json!(VERSION_PROYECTO),
+    );
+    Ok(Some(version))
+}
+
+/// Ruta de la copia de seguridad de un proyecto:
+/// `mi_proyecto.glb` → `mi_proyecto.glb.bak`.
+pub fn ruta_copia_de_seguridad(path: &Path) -> PathBuf {
+    let mut nombre = path.as_os_str().to_os_string();
+    nombre.push(".bak");
+    PathBuf::from(nombre)
+}
+
+/// Copia `path` a `<path>.bak` si esa copia aún no existe.
+///
+/// Se usa antes de guardar por primera vez un proyecto abierto de una versión
+/// antigua: así el archivo original nunca se pierde aunque la migración no
+/// sea perfecta. Devuelve `true` si creó la copia.
+pub fn copia_de_seguridad(path: &Path) -> Result<bool, String> {
+    let copia = ruta_copia_de_seguridad(path);
+    if copia.exists() || !path.exists() {
+        return Ok(false);
+    }
+    std::fs::copy(path, &copia)
+        .map_err(|e| format!("no se pudo crear {}: {}", copia.display(), e))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -500,7 +643,27 @@ mod tests {
             paleta: [[0, 0, 0, 255]; 8],
             fill_color: [128, 128, 128, 255],
             grupos: Vec::new(),
+            version_proyecto: VERSION_PROYECTO,
+            migrado_desde: None,
         }
+    }
+
+    /// Escribe un `.glb` mínimo cuyo bloque JSON es `root` y sin binario.
+    fn escribir_glb_json(path: &Path, root: &serde_json::Value) {
+        let json = serde_json::to_string(root).unwrap();
+        let json_len = align4(json.len());
+        let bin_len = 0usize;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&((12 + 8 + json_len + 8 + bin_len) as u32).to_le_bytes());
+        out.extend_from_slice(&(json_len as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(json.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', json_len - json.len()));
+        out.extend_from_slice(&(bin_len as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        std::fs::write(path, out).unwrap();
     }
 
     /// Devuelve el JSON del GLB (el primer chunk del archivo).
@@ -614,21 +777,113 @@ mod tests {
 
         // GLB válido pero sin extras: no es un proyecto de Simplified.
         let path = ruta("sin_extras.glb");
-        let json = br#"{"asset":{"version":"2.0"}}"#;
-        let json_len = align4(json.len());
-        let bin_len = 0usize;
-        let mut out = Vec::new();
-        out.extend_from_slice(b"glTF");
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&((12 + 8 + json_len + 8 + bin_len) as u32).to_le_bytes());
-        out.extend_from_slice(&(json_len as u32).to_le_bytes());
-        out.extend_from_slice(b"JSON");
-        out.extend_from_slice(json);
-        out.extend(std::iter::repeat_n(b' ', json_len - json.len()));
-        out.extend_from_slice(&(bin_len as u32).to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        std::fs::write(&path, out).unwrap();
+        escribir_glb_json(&path, &serde_json::json!({"asset": {"version": "2.0"}}));
         assert!(importar_glb(&path).is_err());
+    }
+
+    /// Convierte un proyecto actual en el `extras` que escribía la versión 0:
+    /// sin versión, sin grupos y con los campos de forma más antiguos.
+    fn extras_version_0(proyecto: &ProjectData) -> serde_json::Value {
+        let mut extras = serde_json::to_value(proyecto).unwrap();
+        let obj = extras.as_object_mut().unwrap();
+        obj.remove("version_proyecto");
+        obj.remove("grupos");
+        let forma = extras["formas"][0].as_object_mut().unwrap();
+        for campo in [
+            "segmentos",
+            "material",
+            "transparencia",
+            "grupo",
+            "bloqueada",
+            "oculta",
+            "cilindro_radio",
+            "cilindro_alto",
+            "cono_radio",
+            "cono_alto",
+            "capsula_ancho",
+            "capsula_alto",
+            "plano_ancho",
+            "plano_alto",
+        ] {
+            forma.remove(campo);
+        }
+        forma.insert("esfera_segmentos".into(), serde_json::json!(24));
+        extras
+    }
+
+    #[test]
+    fn migra_un_proyecto_antiguo_sin_perder_datos() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.formas[0].nombre = "Viejo".into();
+        proyecto.formas[0].cara_sel = 5;
+        proyecto.formas[0].pixeles[0][0] = 7;
+
+        let extras = extras_version_0(&proyecto);
+        let path = ruta("antiguo.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("el proyecto antiguo debe migrar");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, Some(0));
+        // Lo que había se conserva...
+        assert_eq!(data.formas[0].nombre, "Viejo");
+        assert_eq!(data.formas[0].cara_sel, 5);
+        assert_eq!(data.formas[0].pixeles[0][0], 7);
+        // ...y lo que faltaba toma valores por defecto sanos.
+        assert_eq!(data.formas[0].segmentos, 24);
+        assert_eq!(data.formas[0].material, MaterialTipo::Plastico);
+        assert_eq!(data.formas[0].transparencia, 0.0);
+        assert!(!data.formas[0].bloqueada);
+        assert!(!data.formas[0].oculta);
+        assert_eq!(data.formas[0].grupo, None);
+        assert!(data.grupos.is_empty());
+    }
+
+    #[test]
+    fn un_proyecto_actual_no_se_marca_como_migrado() {
+        let path = ruta("actual.glb");
+        exportar_glb(&proyecto_de_prueba(), &path).unwrap();
+        let data = importar_glb(&path).unwrap();
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, None);
+    }
+
+    #[test]
+    fn rechaza_proyectos_de_una_version_futura() {
+        let mut extras = serde_json::to_value(proyecto_de_prueba()).unwrap();
+        extras["version_proyecto"] = serde_json::json!(VERSION_PROYECTO + 1);
+        let path = ruta("futuro.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let error = match importar_glb(&path) {
+            Ok(_) => panic!("no debe abrir un proyecto del futuro"),
+            Err(e) => e,
+        };
+        assert!(error.contains("más nueva"), "{error}");
+    }
+
+    #[test]
+    fn la_copia_de_seguridad_se_crea_una_sola_vez() {
+        let path = ruta("copia.glb");
+        let copia = ruta("copia.glb.bak");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&copia);
+
+        std::fs::write(&path, b"original").unwrap();
+        assert!(copia_de_seguridad(&path).unwrap());
+        assert_eq!(std::fs::read(&copia).unwrap(), b"original");
+
+        // Si ya existe, no se pisa con el contenido nuevo.
+        std::fs::write(&path, b"nuevo").unwrap();
+        assert!(!copia_de_seguridad(&path).unwrap());
+        assert_eq!(std::fs::read(&copia).unwrap(), b"original");
+        assert_eq!(ruta_copia_de_seguridad(&path), copia);
     }
 
     #[test]
