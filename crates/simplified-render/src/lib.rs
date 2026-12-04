@@ -9,7 +9,7 @@
 //! - la cámara orbital (girar, desplazar y acercar),
 //! - la transformación de toda la escena (los atajos de teclado),
 //! - las mallas y texturas subidas a la GPU,
-//! - y el dibujo de superficies, bordes de selección y fondo.
+//! - y el dibujo de superficies, bordes de selección, ejes del origen y fondo.
 //!
 //! La interfaz y los atajos concretos son responsabilidad de cada app. Este
 //! crate solo sabe dibujar un `Escena` y una `CamaraOrbital`.
@@ -21,10 +21,42 @@ use nalgebra::{
 use simplified_core::{FormaData, FormaTipo, GrupoData, mallas_forma};
 use simplified_geometry::MallaDatos;
 use simplified_materials::{
-    CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, PBR_FRAGMENT_SRC, PBR_VERTEX_SRC, ParametrosMaterial,
-    parametros,
+    CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, EJES_FRAGMENT_SRC, EJES_VERTEX_SRC, PBR_FRAGMENT_SRC,
+    PBR_VERTEX_SRC, ParametrosMaterial, parametros,
 };
 use std::collections::HashSet;
+
+/// Cuánto mide cada eje desde el origen hacia cada lado. El cubo por defecto
+/// mide 1, así que los ejes sobresalen un poco para verse siempre.
+pub const LARGO_EJES: f32 = 1.5;
+
+const COLOR_EJE_X: [f32; 3] = [0.92, 0.18, 0.20];
+const COLOR_EJE_Y: [f32; 3] = [0.16, 0.80, 0.28];
+const COLOR_EJE_Z: [f32; 3] = [0.20, 0.45, 0.95];
+
+/// Vértices de los tres ejes del origen, en el formato `[x,y,z, r,g,b]`.
+///
+/// Cada eje es una sola línea que va del lado negativo al positivo, con su
+/// color en los dos extremos: X rojo, Y verde y Z azul.
+fn vertices_ejes() -> Vec<f32> {
+    let ejes = [
+        ([1.0, 0.0, 0.0], COLOR_EJE_X),
+        ([0.0, 1.0, 0.0], COLOR_EJE_Y),
+        ([0.0, 0.0, 1.0], COLOR_EJE_Z),
+    ];
+    let mut vertices = Vec::with_capacity(ejes.len() * 2 * 6);
+    for (direccion, color) in ejes {
+        for signo in [-1.0, 1.0] {
+            vertices.extend_from_slice(&[
+                direccion[0] * signo * LARGO_EJES,
+                direccion[1] * signo * LARGO_EJES,
+                direccion[2] * signo * LARGO_EJES,
+            ]);
+            vertices.extend_from_slice(&color);
+        }
+    }
+    vertices
+}
 
 /// Lo que hay que dibujar en un momento dado. Son préstamos, no copias: el
 /// renderer lee directamente el estado de la aplicación.
@@ -358,6 +390,38 @@ impl ProgramaCielo {
     }
 }
 
+struct ProgramaEjes {
+    id: glow::Program,
+    u_mvp: Option<glow::UniformLocation>,
+}
+
+impl ProgramaEjes {
+    fn crear(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let id = gl.create_program()?;
+            let vertex = compilar_shader(gl, glow::VERTEX_SHADER, EJES_VERTEX_SRC)?;
+            let fragment = compilar_shader(gl, glow::FRAGMENT_SHADER, EJES_FRAGMENT_SRC)?;
+            gl.attach_shader(id, vertex);
+            gl.attach_shader(id, fragment);
+            gl.link_program(id);
+            if !gl.get_program_link_status(id) {
+                return Err(format!(
+                    "No se pudieron enlazar los ejes: {}",
+                    gl.get_program_info_log(id)
+                ));
+            }
+            gl.detach_shader(id, vertex);
+            gl.detach_shader(id, fragment);
+            gl.delete_shader(vertex);
+            gl.delete_shader(fragment);
+            Ok(Self {
+                id,
+                u_mvp: gl.get_uniform_location(id, "u_mvp"),
+            })
+        }
+    }
+}
+
 struct GpuMalla {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -546,6 +610,10 @@ pub struct Renderer {
     programa: Programa,
     cielo: ProgramaCielo,
     vao_cielo: glow::VertexArray,
+    ejes: ProgramaEjes,
+    vao_ejes: glow::VertexArray,
+    vbo_ejes: glow::Buffer,
+    num_vertices_ejes: i32,
     formas: Vec<GpuForma>,
     plan: Vec<PlanForma>,
     tex_size: usize,
@@ -555,11 +623,36 @@ impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let programa = Programa::crear(gl)?;
         let cielo = ProgramaCielo::crear(gl)?;
+        let ejes = ProgramaEjes::crear(gl)?;
         let vao_cielo = unsafe { gl.create_vertex_array()? };
+        let (vao_ejes, vbo_ejes) = unsafe {
+            let vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(vao));
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let vertices = vertices_ejes();
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&vertices),
+                glow::STATIC_DRAW,
+            );
+            let paso = (6 * std::mem::size_of::<f32>()) as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, paso, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, paso, 12);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            (vao, vbo)
+        };
         Ok(Self {
             programa,
             cielo,
             vao_cielo,
+            ejes,
+            vao_ejes,
+            vbo_ejes,
+            num_vertices_ejes: (vertices_ejes().len() / 6) as i32,
             formas: Vec::new(),
             plan: Vec::new(),
             tex_size: 0,
@@ -684,6 +777,9 @@ impl Renderer {
             gl.delete_vertex_array(self.vao_cielo);
             gl.delete_program(self.programa.id);
             gl.delete_program(self.cielo.id);
+            gl.delete_vertex_array(self.vao_ejes);
+            gl.delete_buffer(self.vbo_ejes);
+            gl.delete_program(self.ejes.id);
         }
     }
 
@@ -722,6 +818,22 @@ impl Renderer {
             gl.use_program(Some(self.cielo.id));
             gl.bind_vertex_array(Some(self.vao_cielo));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Ejes del origen, fijos en el mundo (no les afecta la
+            // transformación de la escena). Van con prueba de profundidad
+            // para que las formas los tapen cuando están delante.
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LESS);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.ejes.id));
+            gl.bind_vertex_array(Some(self.vao_ejes));
+            let mvp_ejes = proyeccion * vista;
+            gl.uniform_matrix_4_f32_slice(self.ejes.u_mvp.as_ref(), false, mvp_ejes.as_slice());
+            gl.line_width(2.0);
+            gl.draw_arrays(glow::LINES, 0, self.num_vertices_ejes);
+            gl.line_width(1.0);
 
             // Preparar el dibujo de formas.
             gl.enable(glow::DEPTH_TEST);
@@ -949,6 +1061,21 @@ mod tests {
             volteada,
             vec![3, 3, 3, 255, 4, 4, 4, 255, 1, 1, 1, 255, 2, 2, 2, 255]
         );
+    }
+
+    #[test]
+    fn los_ejes_van_del_lado_negativo_al_positivo_con_su_color() {
+        let v = vertices_ejes();
+        assert_eq!(v.len(), 3 * 2 * 6);
+        // X: de -LARGO a +LARGO, en rojo.
+        assert_eq!(&v[0..6], &[-LARGO_EJES, 0.0, 0.0, 0.92, 0.18, 0.20]);
+        assert_eq!(&v[6..12], &[LARGO_EJES, 0.0, 0.0, 0.92, 0.18, 0.20]);
+        // Y: verde.
+        assert_eq!(&v[12..18], &[0.0, -LARGO_EJES, 0.0, 0.16, 0.80, 0.28]);
+        assert_eq!(&v[18..24], &[0.0, LARGO_EJES, 0.0, 0.16, 0.80, 0.28]);
+        // Z: azul.
+        assert_eq!(&v[24..30], &[0.0, 0.0, -LARGO_EJES, 0.20, 0.45, 0.95]);
+        assert_eq!(&v[30..36], &[0.0, 0.0, LARGO_EJES, 0.20, 0.45, 0.95]);
     }
 
     #[test]

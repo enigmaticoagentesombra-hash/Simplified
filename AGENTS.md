@@ -112,6 +112,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - El visor 3D ya vive dentro de la misma ventana que el editor, pero el `PaintCallback` es un rectángulo pintado con OpenGL: no es un widget egui, así que no puede llevar tooltips ni hover propios
 
 ## Visualización 3D
+- **Ejes del origen**: tres líneas fijas en el mundo (no les afecta la transformación de la escena) que van de `-LARGO_EJES` a `+LARGO_EJES` (`1.5`) sobre X, Y y Z. Colores estándar: **X rojo, Y verde, Z azul**. Se dibujan con `ProgramaEjes` (shader propio con color por vértice) y prueba de profundidad, así que el cubo las tapa donde está delante. El generador `vertices_ejes()` es una función pura con test.
 - La forma activa se dibuja con bordes cian `[0,1,1]`
 - La cara seleccionada de la forma activa tiene bordes blancos `[1,1,1]`
 - Las formas inactivas tienen bordes negros `[0,0,0]`
