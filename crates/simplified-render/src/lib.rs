@@ -1,6 +1,6 @@
 //! Dibujo de la escena de Simplified sobre OpenGL (`glow`).
 //!
-//! Este crate ya **no usa kiss3d ni abre ventanas**: recibe un contexto de
+//! Este crate **no abre ventanas**: recibe un contexto de
 //! OpenGL (el de eframe/egui) y dibuja dentro del rectángulo que le diga la
 //! aplicación. Así el modelador y el futuro animador pueden tener el visor 3D
 //! dentro de su propia ventana, con los controles flotando encima.
@@ -81,7 +81,7 @@ pub struct CamaraOrbital {
 
 impl Default for CamaraOrbital {
     fn default() -> Self {
-        // Misma vista inicial que tenía kiss3d: (3, 2.5, 3) mirando al origen.
+        // Vista inicial cómoda: (3, 2.5, 3) mirando al origen.
         Self {
             objetivo: Point3::origin(),
             yaw: std::f32::consts::FRAC_PI_4,
@@ -172,8 +172,7 @@ impl RaizEscena {
         self.traslacion += Vector3::new(x, y, z);
     }
 
-    /// Rota la escena antes de la rotación que ya tuviera (`q * actual`), igual
-    /// que hacía `prepend_to_local_rotation` en kiss3d.
+    /// Rota la escena antes de la rotación que ya tuviera (`q * actual`).
     pub fn rotar(&mut self, rx: f32, ry: f32, rz: f32) {
         if rx != 0.0 || ry != 0.0 || rz != 0.0 {
             self.rotacion = UnitQuaternion::from_euler_angles(rx, ry, rz) * self.rotacion;
@@ -215,7 +214,7 @@ impl MallaCruda {
                 vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 vec![0, 1, 2, 0, 2, 3],
                 // Solo el borde de la cara: sin la diagonal de los dos
-                // triángulos, que en kiss3d sí se veía.
+                // triángulos, que antes se veía.
                 vec![0, 1, 1, 2, 2, 3, 3, 0],
             ),
             _ => return None,
@@ -625,12 +624,13 @@ impl Renderer {
         let cielo = ProgramaCielo::crear(gl)?;
         let ejes = ProgramaEjes::crear(gl)?;
         let vao_cielo = unsafe { gl.create_vertex_array()? };
+        let vertices = vertices_ejes();
+        let num_vertices_ejes = (vertices.len() / 6) as i32;
         let (vao_ejes, vbo_ejes) = unsafe {
             let vao = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(vao));
             let vbo = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let vertices = vertices_ejes();
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
                 bytemuck::cast_slice(&vertices),
@@ -652,7 +652,7 @@ impl Renderer {
             ejes,
             vao_ejes,
             vbo_ejes,
-            num_vertices_ejes: (vertices_ejes().len() / 6) as i32,
+            num_vertices_ejes,
             formas: Vec::new(),
             plan: Vec::new(),
             tex_size: 0,

@@ -15,8 +15,8 @@
 //!    misma ventana de egui; la cámara y los atajos viven en `UiApp`.
 //! 4. **Tests**.
 //!
-//! Todo corre en el hilo principal: ya no hay una segunda ventana nativa ni
-//! un hilo de kiss3d. El estado compartido sigue detrás de `Arc<Mutex<_>>`
+//! Todo corre en el hilo principal: no hay una segunda ventana nativa ni un
+//! hilo de render aparte. El estado compartido sigue detrás de `Arc<Mutex<_>>`
 //! porque el callback de dibujo de egui lo necesita.
 
 use simplified_core::{
@@ -1304,8 +1304,7 @@ impl UiApp {
         }
     }
 
-    /// Los mismos atajos que tenía la ventana de kiss3d, pero solo cuando
-    /// ningún campo de texto está escribiendo.
+    /// Atajos de escena, solo cuando ningún campo de texto está escribiendo.
     fn procesar_atajos_escena(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;

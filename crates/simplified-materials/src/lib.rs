@@ -1,6 +1,6 @@
 //! Aspecto de los materiales de Simplified para el visor 3D.
 //!
-//! Este crate ya **no depende de kiss3d**: solo guarda los parámetros de cada
+//! Este crate **no depende de ninguna biblioteca de ventanas**: solo guarda los parámetros de cada
 //! material (`Plastico`, `Metal`, `Mate`, `Espejo`) y el código GLSL que usa
 //! el visor. El dibujo real (programas, mallas y texturas) vive en
 //! `simplified-render`, que habla directamente con OpenGL mediante `glow`.
