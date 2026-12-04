@@ -12,6 +12,7 @@ path = "src/main.rs"
 simplified-core = { path = "../../crates/simplified-core" }
 simplified-io = { path = "../../crates/simplified-io" }
 simplified-render = { path = "../../crates/simplified-render" }
-kiss3d = "0.36"
 egui = "0.28"
 eframe = "0.28"
+egui_glow = "0.28"
+glow = "0.13"

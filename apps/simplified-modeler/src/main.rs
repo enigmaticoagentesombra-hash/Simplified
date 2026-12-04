@@ -11,12 +11,13 @@
 //!
 //! 1. **Estado compartido**: `SharedState` (estado de la app) y guardado.
 //! 2. **Interfaz**: `UiApp` (eframe/egui) y traducciones.
-//! 3. **Visor 3D**: `usar_kiss3d` (ventana, cámara y teclado; el dibujo está
-//!    en `simplified-render`).
+//! 3. **Visor 3D**: el renderer de `simplified-render` dibuja dentro de la
+//!    misma ventana de egui; la cámara y los atajos viven en `UiApp`.
 //! 4. **Tests**.
 //!
-//! Hilos: la interfaz corre en el hilo principal y el visor 3D en otro;
-//! ambos comparten el estado con `Arc<Mutex<SharedState>>`.
+//! Todo corre en el hilo principal: ya no hay una segunda ventana nativa ni
+//! un hilo de kiss3d. El estado compartido sigue detrás de `Arc<Mutex<_>>`
+//! porque el callback de dibujo de egui lo necesita.
 
 use simplified_core::{
     ElementoPapelera, FormaData, FormaPapelera, FormaTipo, GrupoData, GrupoPapelera, MaterialTipo,
@@ -26,7 +27,7 @@ use simplified_io::{
     Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
     guardar_ajustes, importar_glb, sanitize_filename,
 };
-use simplified_render::{ShapeGroup, agregar_cielo, crear_textura, rebuild_shapes, subir_textura};
+use simplified_render::{CamaraOrbital, Escena, RaizEscena, Renderer};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -429,12 +430,6 @@ fn main() {
     ];
 
     let state = Arc::new(Mutex::new(SharedState::new(8, paleta_ini)));
-    let state_3d = state.clone();
-
-    // El hilo 3D vive en segundo plano mientras la app esté abierta.
-    // No lo esperamos con join(): al cerrar la ventana de la UI el proceso
-    // termina y el hilo muere con él.
-    std::thread::spawn(move || usar_kiss3d(state_3d));
 
     let app = UiApp {
         state,
@@ -446,7 +441,6 @@ fn main() {
         grupo_activo: 0,
         autosave_pend: false,
         autosave_start: 0.0,
-        prev_dirty: false,
         autosave_activo: false,
         editing_paleta: None,
         show_fill_picker: false,
@@ -463,11 +457,22 @@ fn main() {
         dialogo: None,
         ajustes: cargar_ajustes(&ajustes_path()),
         vaciar_pendiente: false,
+        gl: None,
+        visor: None,
+        error_visor: None,
+        camara: CamaraOrbital::default(),
+        raiz: RaizEscena::default(),
+        editor_visible: true,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(egui::vec2(440.0, 720.0))
-            .with_min_inner_size(egui::vec2(360.0, 500.0)),
+            .with_inner_size(egui::vec2(1200.0, 720.0))
+            .with_min_inner_size(egui::vec2(800.0, 520.0)),
+        // egui no necesita profundidad, pero el visor 3D sí. El
+        // multisampling suaviza los bordes de las formas.
+        depth_buffer: 24,
+        multisampling: 4,
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     eframe::run_native(
@@ -475,6 +480,19 @@ fn main() {
         opts,
         Box::new(|cc| {
             configurar_estilo(&cc.egui_ctx);
+            let mut app = app;
+            match cc.gl.clone() {
+                Some(gl) => match Renderer::new(&gl) {
+                    Ok(renderer) => {
+                        app.visor = Some(Arc::new(Mutex::new(renderer)));
+                        app.gl = Some(gl);
+                    }
+                    Err(e) => app.error_visor = Some(e),
+                },
+                None => {
+                    app.error_visor = Some("eframe no pudo crear el contexto OpenGL.".to_string())
+                }
+            }
             Ok(Box::new(app))
         }),
     )
@@ -721,6 +739,8 @@ struct Texts {
     papelera_vacia: &'static str,
     horas_restantes: &'static str,
     borrado_a_papelera: &'static str,
+    editor: &'static str,
+    ayuda_camara: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -809,6 +829,8 @@ const TEXTS: [Texts; 3] = [
         papelera_vacia: "La papelera está vacía.",
         horas_restantes: "Se borra en {} h",
         borrado_a_papelera: "«{}» se movió a la papelera. Se borrará para siempre en 48 h.",
+        editor: "Editor",
+        ayuda_camara: "Arrastra para girar · botón derecho para mover · rueda para acercar",
     },
     Texts {
         lienzo: "Canvas",
@@ -895,6 +917,8 @@ const TEXTS: [Texts; 3] = [
         papelera_vacia: "The trash is empty.",
         horas_restantes: "Deleted in {} h",
         borrado_a_papelera: "«{}» moved to the trash. It will be permanently deleted in 48 h.",
+        editor: "Editor",
+        ayuda_camara: "Drag to orbit · right button to pan · wheel to zoom",
     },
     Texts {
         lienzo: "Toile",
@@ -981,6 +1005,8 @@ const TEXTS: [Texts; 3] = [
         papelera_vacia: "La corbeille est vide.",
         horas_restantes: "Supprimé dans {} h",
         borrado_a_papelera: "«{}» déplacé dans la corbeille. Il sera supprimé définitivement dans 48 h.",
+        editor: "Éditeur",
+        ayuda_camara: "Glisser pour tourner · bouton droit pour déplacer · molette pour zoomer",
     },
 ];
 
@@ -1185,7 +1211,6 @@ struct UiApp {
     grupo_activo: usize,
     autosave_pend: bool,
     autosave_start: f64,
-    prev_dirty: bool,
     autosave_activo: bool,
     editing_paleta: Option<usize>,
     show_fill_picker: bool,
@@ -1208,11 +1233,138 @@ struct UiApp {
     ajustes: Ajustes,
     /// El usuario pidió vaciar la papelera y falta confirmar.
     vaciar_pendiente: bool,
+    /// Contexto GL, para sincronizar mallas y texturas desde `update`.
+    gl: Option<Arc<glow::Context>>,
+    /// Renderer GL compartido con el callback de dibujo de egui.
+    visor: Option<Arc<Mutex<Renderer>>>,
+    /// Si el contexto OpenGL no se pudo preparar, se muestra aquí el motivo.
+    error_visor: Option<String>,
+    camara: CamaraOrbital,
+    raiz: RaizEscena,
+    /// El panel del editor se puede ocultar para ver la escena entera.
+    editor_visible: bool,
 }
 
 impl UiApp {
     fn tx(&self) -> &'static Texts {
         &TEXTS[self.lang as usize]
+    }
+
+    /// Sube a la GPU los cambios de geometría y texturas y prepara el plan de
+    /// dibujo que usará el callback de egui.
+    fn sincronizar_visor(&mut self) {
+        let Some(visor) = self.visor.clone() else {
+            return;
+        };
+        let Some(gl) = self.gl.clone() else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap();
+        let reconstruir = st.shape_dirty || st.res_dirty;
+        let resultado = {
+            let escena = Escena {
+                formas: &st.formas,
+                grupos: &st.grupos,
+                tex_size: st.tex_size,
+                activa: st.forma_activa,
+            };
+            match visor.lock() {
+                Ok(mut renderer) => renderer.sincronizar(&gl, escena, reconstruir),
+                Err(_) => Ok(()),
+            }
+        };
+        if let Err(error) = resultado {
+            self.error_visor = Some(error);
+        }
+        st.shape_dirty = false;
+        st.res_dirty = false;
+    }
+
+    /// Cámara orbital con el ratón: izquierdo gira, derecho/central desplaza,
+    /// rueda acerca y doble clic vuelve a la vista inicial.
+    fn procesar_camara(&mut self, ctx: &egui::Context, respuesta: &egui::Response) {
+        if respuesta.dragged_by(egui::PointerButton::Primary) {
+            let d = respuesta.drag_delta();
+            self.camara.girar(d.x, d.y);
+        }
+        if respuesta.dragged_by(egui::PointerButton::Secondary)
+            || respuesta.dragged_by(egui::PointerButton::Middle)
+        {
+            let d = respuesta.drag_delta();
+            self.camara.desplazar(d.x, d.y);
+        }
+        if respuesta.hovered() {
+            let rueda = ctx.input(|i| i.smooth_scroll_delta.y);
+            if rueda != 0.0 {
+                self.camara.acercar(rueda);
+            }
+        }
+        if respuesta.double_clicked() {
+            self.camara = CamaraOrbital::default();
+        }
+    }
+
+    /// Los mismos atajos que tenía la ventana de kiss3d, pero solo cuando
+    /// ningún campo de texto está escribiendo.
+    fn procesar_atajos_escena(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let paso = 0.05;
+        ctx.input(|i| {
+            let mut mover = [0.0f32; 3];
+            if i.key_down(egui::Key::ArrowLeft) {
+                mover[0] -= paso;
+            }
+            if i.key_down(egui::Key::ArrowRight) {
+                mover[0] += paso;
+            }
+            if i.key_down(egui::Key::ArrowUp) {
+                mover[1] += paso;
+            }
+            if i.key_down(egui::Key::ArrowDown) {
+                mover[1] -= paso;
+            }
+            if i.key_down(egui::Key::W) {
+                mover[2] -= paso;
+            }
+            if i.key_down(egui::Key::S) {
+                mover[2] += paso;
+            }
+            if mover != [0.0; 3] {
+                self.raiz.mover_ejes(mover[0], mover[1], mover[2]);
+            }
+
+            let mut rot = [0.0f32; 3];
+            if i.key_down(egui::Key::Q) {
+                rot[1] -= 0.03;
+            }
+            if i.key_down(egui::Key::E) {
+                rot[1] += 0.03;
+            }
+            if i.key_down(egui::Key::R) {
+                rot[0] -= 0.03;
+            }
+            if i.key_down(egui::Key::T) {
+                rot[0] += 0.03;
+            }
+            if i.key_down(egui::Key::Y) {
+                rot[2] += 0.03;
+            }
+            if i.key_down(egui::Key::U) {
+                rot[2] -= 0.03;
+            }
+            if rot != [0.0; 3] {
+                self.raiz.rotar(rot[0], rot[1], rot[2]);
+            }
+
+            if i.key_down(egui::Key::Equals) || i.key_down(egui::Key::Plus) {
+                self.raiz.escalar(1.01);
+            }
+            if i.key_down(egui::Key::Minus) {
+                self.raiz.escalar(0.99);
+            }
+        });
     }
 
     /// Olvida el historial (al abrir otro proyecto, por ejemplo). La primera
@@ -1623,14 +1775,16 @@ impl eframe::App for UiApp {
         let now = ctx.input(|i| i.time);
         {
             let mut st = self.state.lock().unwrap();
-            if st.project_path.is_some() && !self.prev_dirty && st.dirty {
+            // `dirty` es un aviso de "hubo cambios". Lo consumimos aquí para
+            // que el temporizador pueda avanzar; cada cambio nuevo lo vuelve a
+            // poner a true y reinicia la espera.
+            if st.project_path.is_some() && st.dirty {
                 self.autosave_pend = true;
                 self.autosave_start = now;
             }
-            self.prev_dirty = st.dirty;
+            st.dirty = false;
             if self.autosave_activo
                 && self.autosave_pend
-                && !st.dirty
                 && now - self.autosave_start >= 1.5
                 && let Some(path) = st.project_path.clone()
                 && guardar_proyecto(&mut st, &path).is_ok()
@@ -1640,56 +1794,142 @@ impl eframe::App for UiApp {
             }
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let pestanas = [
-                    (0, self.tx().lienzo),
-                    (1, self.tx().forma),
-                    (2, self.tx().avanzado),
-                    (3, self.tx().proyecto),
-                ];
-                for (i, texto) in pestanas {
-                    if boton_pestana(ui, self.tab == i, texto).clicked() {
-                        self.tab = i;
-                    }
+        self.sincronizar_visor();
+        self.procesar_atajos_escena(ctx);
+
+        // Visor 3D a pantalla completa, detrás del editor flotante.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let respuesta = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                self.procesar_camara(ctx, &respuesta);
+
+                if let Some(visor) = &self.visor {
+                    let visor = visor.clone();
+                    let camara = self.camara;
+                    let raiz = self.raiz;
+                    ui.painter().add(egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                            let px = info.viewport_in_pixels();
+                            if px.width_px <= 0 || px.height_px <= 0 {
+                                return;
+                            }
+                            if let Ok(renderer) = visor.lock() {
+                                renderer.dibujar(
+                                    painter.gl(),
+                                    px.width_px,
+                                    px.height_px,
+                                    &camara,
+                                    &raiz,
+                                );
+                            }
+                        })),
+                    });
+                }
+
+                if let Some(error) = &self.error_visor {
+                    ui.colored_label(PELIGRO, format!("Visor 3D: {error}"));
                 }
             });
-            ui.add_space(4.0);
 
-            let state_arc = self.state.clone();
-            let mut state = state_arc.lock().unwrap();
+        // Si el editor está oculto, un botón pequeño permite recuperarlo.
+        if !self.editor_visible {
+            egui::Area::new(egui::Id::new("abrir_editor"))
+                .fixed_pos(egui::pos2(12.0, 12.0))
+                .show(ctx, |ui| {
+                    if boton_primario(ui, self.tx().editor).clicked() {
+                        self.editor_visible = true;
+                    }
+                });
+        }
 
-            let num_keys = [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::Num5,
-                egui::Key::Num6,
-                egui::Key::Num7,
-                egui::Key::Num8,
-            ];
-            for (i, key) in num_keys.iter().enumerate() {
-                if ui.input(|input| input.key_pressed(*key)) {
-                    state.color = state.paleta[i];
+        // Ayuda de cámara discreta, sobre el fondo claro del visor.
+        egui::Area::new(egui::Id::new("ayuda_camara"))
+            .fixed_pos(egui::pos2(
+                12.0,
+                (ctx.screen_rect().bottom() - 34.0).max(12.0),
+            ))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(self.tx().ayuda_camara)
+                        .color(egui::Color32::from_rgb(48, 58, 74)),
+                );
+            });
+
+        // El editor flota sobre el visor y nunca sale de esta ventana.
+        let mut editor_abierto = self.editor_visible;
+        egui::Window::new(self.tx().editor)
+            .id(egui::Id::new("editor_flotante"))
+            .open(&mut editor_abierto)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+            .default_width(420.0)
+            .default_height((ctx.screen_rect().height() - 30.0).clamp(420.0, 640.0))
+            .min_width(360.0)
+            .max_height((ctx.screen_rect().height() - 20.0).max(200.0))
+            .resizable(true)
+            .collapsible(false)
+            .constrain(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let pestanas = [
+                        (0, self.tx().lienzo),
+                        (1, self.tx().forma),
+                        (2, self.tx().avanzado),
+                        (3, self.tx().proyecto),
+                    ];
+                    for (i, texto) in pestanas {
+                        if boton_pestana(ui, self.tab == i, texto).clicked() {
+                            self.tab = i;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+
+                let state_arc = self.state.clone();
+                let mut state = state_arc.lock().unwrap();
+
+                let num_keys = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                ];
+                for (i, key) in num_keys.iter().enumerate() {
+                    if ui.input(|input| input.key_pressed(*key)) {
+                        state.color = state.paleta[i];
+                    }
                 }
-            }
 
-            match self.tab {
-                0 => self.ui_lienzo(ui, &mut state),
-                1 => self.ui_forma_tab(ui, &mut state),
-                2 => self.ui_avanzado(ui, &mut state),
-                3 => self.ui_proyecto(ui, &mut state),
-                _ => {}
-            }
-        });
+                match self.tab {
+                    0 => self.ui_lienzo(ui, &mut state),
+                    1 => self.ui_forma_tab(ui, &mut state),
+                    2 => self.ui_avanzado(ui, &mut state),
+                    3 => self.ui_proyecto(ui, &mut state),
+                    _ => {}
+                }
+            });
+        self.editor_visible = editor_abierto;
 
         // Borrar ya no destruye: mueve a la papelera, con o sin confirmación.
         self.resolver_borrado_pendiente(ctx);
         self.mostrar_dialogo(ctx);
         self.actualizar_historial(now);
         ctx.request_repaint();
+    }
+
+    fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let (Some(gl), Some(visor)) = (gl, &self.visor)
+            && let Ok(mut renderer) = visor.lock()
+        {
+            renderer.destruir(gl);
+        }
     }
 }
 
@@ -1757,184 +1997,137 @@ impl UiApp {
     }
 
     fn ui_lienzo(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(format!("{} {}", self.tx().pintando, state.forma().nombre))
-                    .color(TEXTO_SUAVE),
-            );
-            ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} {}", self.tx().pintando, state.forma().nombre))
+                        .color(TEXTO_SUAVE),
+                );
+                ui.separator();
 
-            let a = state.forma_activa;
-            let bloqueada = state.formas[a].bloqueada;
-            let forma = &mut state.formas[a];
+                let a = state.forma_activa;
+                let bloqueada = state.formas[a].bloqueada;
+                let forma = &mut state.formas[a];
 
-            match forma.tipo {
-                FormaTipo::Cubo
-                | FormaTipo::Cuboide
-                | FormaTipo::PirCuadrada
-                | FormaTipo::Cilindro
-                | FormaTipo::Cono => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.spacing_mut().button_padding.x = 7.0;
-                        for i in 0..forma.pixeles.len() {
-                            let label = format!("{} {}", self.tx().cara, i + 1);
-                            if boton_pestana(ui, forma.cara_sel == i, &label).clicked() {
-                                forma.cara_sel = i;
-                                state.dirty = true;
+                match forma.tipo {
+                    FormaTipo::Cubo
+                    | FormaTipo::Cuboide
+                    | FormaTipo::PirCuadrada
+                    | FormaTipo::Cilindro
+                    | FormaTipo::Cono => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().button_padding.x = 7.0;
+                            for i in 0..forma.pixeles.len() {
+                                let label = format!("{} {}", self.tx().cara, i + 1);
+                                if boton_pestana(ui, forma.cara_sel == i, &label).clicked() {
+                                    forma.cara_sel = i;
+                                    state.dirty = true;
+                                }
                             }
-                        }
-                    });
-                }
-                FormaTipo::Esfera => {
-                    subencabezado(ui, "Textura de la esfera (proyección equirrectangular):");
-                }
-                _ => {}
-            }
-
-            ui.separator();
-
-            let tex_size = state.tex_size;
-            let target = 280.0f32;
-            let celda = (target / tex_size as f32).clamp(10.0, 35.0);
-            let lado = tex_size as f32 * celda;
-            // Centrado: deja el mismo aire a los dos lados del lienzo.
-            let (resp, painter) = ui
-                .horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - lado) * 0.5).max(0.0));
-                    ui.allocate_painter(egui::Vec2::new(lado, lado), egui::Sense::click_and_drag())
-                })
-                .inner;
-            let pixeles = &state.formas[a].pixeles[state.formas[a]
-                .cara_sel
-                .min(state.formas[a].pixeles.len() - 1)];
-            for y in 0..tex_size {
-                for x in 0..tex_size {
-                    let i = (y * tex_size + x) * 4;
-                    let min = egui::pos2(
-                        resp.rect.min.x + x as f32 * celda,
-                        resp.rect.min.y + y as f32 * celda,
-                    );
-                    let rect =
-                        egui::Rect::from_min_max(min, egui::pos2(min.x + celda, min.y + celda));
-                    let c = egui::Color32::from_rgb(pixeles[i], pixeles[i + 1], pixeles[i + 2]);
-                    painter.rect_filled(rect, 0.0, c);
-                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::GRAY));
-                }
-            }
-
-            if let Some(pos) = resp.hover_pos() {
-                let px = ((pos.x - resp.rect.min.x) / celda) as usize;
-                let py = ((pos.y - resp.rect.min.y) / celda) as usize;
-                if px < tex_size && py < tex_size {
-                    // Pintar solo con el botón IZQUIERDO. Con el derecho se
-                    // usa el gotero, y no debe pintar por el camino.
-                    let is_painting = ui.input(|i| i.pointer.primary_down());
-                    ui.label(format!("{} ({}, {})", self.tx().pixel, px, py));
-
-                    let center = egui::pos2(
-                        resp.rect.min.x + (px as f32 + 0.5) * celda,
-                        resp.rect.min.y + (py as f32 + 0.5) * celda,
-                    );
-                    let r = state.tam_pincel as f32 * celda / 2.0;
-                    if r > 0.0 {
-                        painter.circle_stroke(
-                            center,
-                            r,
-                            egui::Stroke::new(2.0, egui::Color32::WHITE),
-                        );
+                        });
                     }
+                    FormaTipo::Esfera => {
+                        subencabezado(ui, "Textura de la esfera (proyección equirrectangular):");
+                    }
+                    _ => {}
+                }
 
-                    if is_painting && !bloqueada {
-                        let t = state.tam_pincel;
-                        let color = state.color;
-                        let cs = state.formas[a]
-                            .cara_sel
-                            .min(state.formas[a].pixeles.len() - 1);
-                        for y in py.saturating_sub(t / 2)..(py + t.div_ceil(2)).min(tex_size) {
-                            for x in px.saturating_sub(t / 2)..(px + t.div_ceil(2)).min(tex_size) {
-                                let i = (y * tex_size + x) * 4;
-                                state.formas[a].pixeles[cs][i..i + 4].copy_from_slice(&color);
+                ui.separator();
+
+                let tex_size = state.tex_size;
+                let target = 280.0f32;
+                let celda = (target / tex_size as f32).clamp(10.0, 35.0);
+                let lado = tex_size as f32 * celda;
+                // Centrado: deja el mismo aire a los dos lados del lienzo.
+                let (resp, painter) = ui
+                    .horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - lado) * 0.5).max(0.0));
+                        ui.allocate_painter(
+                            egui::Vec2::new(lado, lado),
+                            egui::Sense::click_and_drag(),
+                        )
+                    })
+                    .inner;
+                let pixeles = &state.formas[a].pixeles[state.formas[a]
+                    .cara_sel
+                    .min(state.formas[a].pixeles.len() - 1)];
+                for y in 0..tex_size {
+                    for x in 0..tex_size {
+                        let i = (y * tex_size + x) * 4;
+                        let min = egui::pos2(
+                            resp.rect.min.x + x as f32 * celda,
+                            resp.rect.min.y + y as f32 * celda,
+                        );
+                        let rect =
+                            egui::Rect::from_min_max(min, egui::pos2(min.x + celda, min.y + celda));
+                        let c = egui::Color32::from_rgb(pixeles[i], pixeles[i + 1], pixeles[i + 2]);
+                        painter.rect_filled(rect, 0.0, c);
+                        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::GRAY));
+                    }
+                }
+
+                if let Some(pos) = resp.hover_pos() {
+                    let px = ((pos.x - resp.rect.min.x) / celda) as usize;
+                    let py = ((pos.y - resp.rect.min.y) / celda) as usize;
+                    if px < tex_size && py < tex_size {
+                        // Pintar solo con el botón IZQUIERDO. Con el derecho se
+                        // usa el gotero, y no debe pintar por el camino.
+                        let is_painting = ui.input(|i| i.pointer.primary_down());
+                        ui.label(format!("{} ({}, {})", self.tx().pixel, px, py));
+
+                        let center = egui::pos2(
+                            resp.rect.min.x + (px as f32 + 0.5) * celda,
+                            resp.rect.min.y + (py as f32 + 0.5) * celda,
+                        );
+                        let r = state.tam_pincel as f32 * celda / 2.0;
+                        if r > 0.0 {
+                            painter.circle_stroke(
+                                center,
+                                r,
+                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                            );
+                        }
+
+                        if is_painting && !bloqueada {
+                            let t = state.tam_pincel;
+                            let color = state.color;
+                            let cs = state.formas[a]
+                                .cara_sel
+                                .min(state.formas[a].pixeles.len() - 1);
+                            for y in py.saturating_sub(t / 2)..(py + t.div_ceil(2)).min(tex_size) {
+                                for x in
+                                    px.saturating_sub(t / 2)..(px + t.div_ceil(2)).min(tex_size)
+                                {
+                                    let i = (y * tex_size + x) * 4;
+                                    state.formas[a].pixeles[cs][i..i + 4].copy_from_slice(&color);
+                                }
                             }
+                            state.marcar_pixeles();
                         }
-                        state.marcar_pixeles();
-                    }
 
-                    if resp.secondary_clicked() {
-                        let i = (py * tex_size + px) * 4;
-                        let cs = state.formas[a]
-                            .cara_sel
-                            .min(state.formas[a].pixeles.len() - 1);
-                        state.color = [
-                            state.formas[a].pixeles[cs][i],
-                            state.formas[a].pixeles[cs][i + 1],
-                            state.formas[a].pixeles[cs][i + 2],
-                            255,
-                        ];
-                    }
-                }
-            }
-
-            ui.separator();
-
-            ui.label(self.tx().color);
-            let paleta = state.paleta;
-            ui.horizontal(|ui| {
-                for &c in &paleta {
-                    let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
-                    let (id, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
-                    let resp = ui.interact(rect, id, egui::Sense::click());
-                    ui.painter().rect_filled(rect, 2.0, color);
-                    ui.painter().rect_stroke(
-                        rect,
-                        2.0,
-                        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
-                    );
-                    if resp.clicked() {
-                        state.color = c;
-                    }
-                }
-                if ui.button("+").clicked() {
-                    self.show_color_picker = true;
-                    self.picker_color = [state.color[0], state.color[1], state.color[2]];
-                }
-            });
-
-            if self.show_color_picker {
-                let mut open = true;
-                egui::Window::new(self.tx().selector_color)
-                    .open(&mut open)
-                    .default_width(300.0)
-                    .show(ui.ctx(), |ui| {
-                        ui.spacing_mut().slider_width = ui.available_width() - 10.0;
-                        let mut c32 = egui::Color32::from_rgb(
-                            self.picker_color[0],
-                            self.picker_color[1],
-                            self.picker_color[2],
-                        );
-                        if egui::color_picker::color_picker_color32(
-                            ui,
-                            &mut c32,
-                            egui::color_picker::Alpha::Opaque,
-                        ) {
-                            self.picker_color = [c32[0], c32[1], c32[2]];
-                            state.color = [c32[0], c32[1], c32[2], 255];
+                        if resp.secondary_clicked() {
+                            let i = (py * tex_size + px) * 4;
+                            let cs = state.formas[a]
+                                .cara_sel
+                                .min(state.formas[a].pixeles.len() - 1);
+                            state.color = [
+                                state.formas[a].pixeles[cs][i],
+                                state.formas[a].pixeles[cs][i + 1],
+                                state.formas[a].pixeles[cs][i + 2],
+                                255,
+                            ];
                         }
-                    });
-                if !open {
-                    self.show_color_picker = false;
-                    let color = state.color;
-                    if !self.custom_colors.contains(&color) {
-                        self.custom_colors.push(color);
                     }
                 }
-            }
 
-            if !self.custom_colors.is_empty() {
-                ui.label(self.tx().colores_guardados);
+                ui.separator();
+
+                ui.label(self.tx().color);
+                let paleta = state.paleta;
                 ui.horizontal(|ui| {
-                    let mut quitar = None;
-                    for (i, &c) in self.custom_colors.iter().enumerate() {
+                    for &c in &paleta {
                         let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
                         let (id, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
                         let resp = ui.interact(rect, id, egui::Sense::click());
@@ -1947,51 +2140,105 @@ impl UiApp {
                         if resp.clicked() {
                             state.color = c;
                         }
-                        if resp.secondary_clicked() {
-                            quitar = Some(i);
-                        }
                     }
-                    if let Some(i) = quitar {
-                        self.custom_colors.remove(i);
+                    if ui.button("+").clicked() {
+                        self.show_color_picker = true;
+                        self.picker_color = [state.color[0], state.color[1], state.color[2]];
                     }
                 });
-            }
 
-            ui.separator();
-            ui.add(egui::Slider::new(&mut state.tam_pincel, 0..=8).text(self.tx().pincel));
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!bloqueada, egui::Button::new(self.tx().limpiar_cara))
-                    .clicked()
-                {
-                    let c = state.fill_color;
-                    let cs = state.formas[a]
-                        .cara_sel
-                        .min(state.formas[a].pixeles.len() - 1);
-                    for px in state.formas[a].pixeles[cs].chunks_exact_mut(4) {
-                        px.copy_from_slice(&c);
-                    }
-                    state.marcar_pixeles();
-                }
-                if ui
-                    .add_enabled(!bloqueada, egui::Button::new(self.tx().llenar_todo))
-                    .clicked()
-                {
-                    let c = state.color;
-                    for cara in state.formas[a].pixeles.iter_mut() {
-                        for px in cara.chunks_exact_mut(4) {
-                            px.copy_from_slice(&c);
+                if self.show_color_picker {
+                    let mut open = true;
+                    egui::Window::new(self.tx().selector_color)
+                        .open(&mut open)
+                        .default_width(300.0)
+                        .show(ui.ctx(), |ui| {
+                            ui.spacing_mut().slider_width = ui.available_width() - 10.0;
+                            let mut c32 = egui::Color32::from_rgb(
+                                self.picker_color[0],
+                                self.picker_color[1],
+                                self.picker_color[2],
+                            );
+                            if egui::color_picker::color_picker_color32(
+                                ui,
+                                &mut c32,
+                                egui::color_picker::Alpha::Opaque,
+                            ) {
+                                self.picker_color = [c32[0], c32[1], c32[2]];
+                                state.color = [c32[0], c32[1], c32[2], 255];
+                            }
+                        });
+                    if !open {
+                        self.show_color_picker = false;
+                        let color = state.color;
+                        if !self.custom_colors.contains(&color) {
+                            self.custom_colors.push(color);
                         }
                     }
-                    state.marcar_pixeles();
+                }
+
+                if !self.custom_colors.is_empty() {
+                    ui.label(self.tx().colores_guardados);
+                    ui.horizontal(|ui| {
+                        let mut quitar = None;
+                        for (i, &c) in self.custom_colors.iter().enumerate() {
+                            let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                            let (id, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
+                            let resp = ui.interact(rect, id, egui::Sense::click());
+                            ui.painter().rect_filled(rect, 2.0, color);
+                            ui.painter().rect_stroke(
+                                rect,
+                                2.0,
+                                egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                            );
+                            if resp.clicked() {
+                                state.color = c;
+                            }
+                            if resp.secondary_clicked() {
+                                quitar = Some(i);
+                            }
+                        }
+                        if let Some(i) = quitar {
+                            self.custom_colors.remove(i);
+                        }
+                    });
+                }
+
+                ui.separator();
+                ui.add(egui::Slider::new(&mut state.tam_pincel, 0..=8).text(self.tx().pincel));
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!bloqueada, egui::Button::new(self.tx().limpiar_cara))
+                        .clicked()
+                    {
+                        let c = state.fill_color;
+                        let cs = state.formas[a]
+                            .cara_sel
+                            .min(state.formas[a].pixeles.len() - 1);
+                        for px in state.formas[a].pixeles[cs].chunks_exact_mut(4) {
+                            px.copy_from_slice(&c);
+                        }
+                        state.marcar_pixeles();
+                    }
+                    if ui
+                        .add_enabled(!bloqueada, egui::Button::new(self.tx().llenar_todo))
+                        .clicked()
+                    {
+                        let c = state.color;
+                        for cara in state.formas[a].pixeles.iter_mut() {
+                            for px in cara.chunks_exact_mut(4) {
+                                px.copy_from_slice(&c);
+                            }
+                        }
+                        state.marcar_pixeles();
+                    }
+                });
+
+                if !state.mensaje.is_empty() {
+                    ui.label(&state.mensaje);
                 }
             });
-
-            if !state.mensaje.is_empty() {
-                ui.label(&state.mensaje);
-            }
-        });
     }
 
     fn ui_forma_tab(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
@@ -2014,1078 +2261,882 @@ impl UiApp {
 
     fn ui_forma(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         ui.spacing_mut().interact_size.y = 28.0;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            encabezado(ui, self.tx().formas);
-            ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().formas);
+                ui.separator();
 
-            let mut borrar: Option<usize> = None;
-            for i in 0..state.formas.len() {
-                let activa = state.forma_activa == i;
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(activa, &state.formas[i].nombre)
-                        .clicked()
-                    {
-                        state.forma_activa = i;
-                    }
-                    let badge = match state.formas[i].tipo {
-                        FormaTipo::Cubo => self.tx().cubo,
-                        FormaTipo::Cuboide => self.tx().cuboide,
-                        FormaTipo::PirCuadrada => self.tx().piramide,
-                        FormaTipo::Esfera => self.tx().esfera,
-                        FormaTipo::Cilindro => self.tx().cilindro,
-                        FormaTipo::Cono => self.tx().cono,
-                        FormaTipo::Capsula => self.tx().capsula,
-                        FormaTipo::Plano => self.tx().plano,
-                    };
-                    ui.label(badge);
-                    if ui.button("X").clicked() && state.formas.len() > 1 {
-                        borrar = Some(i);
-                    }
-                    if ui.button("+").clicked() {
-                        let mut f = state.formas[i].clone();
-                        f.nombre = format!("{} (copia)", f.nombre);
-                        f.posicion[0] += 1.5;
-                        state.formas.insert(i + 1, f);
-                        state.forma_activa = i + 1;
-                        state.shape_dirty = true;
-                        state.dirty = true;
-                    }
-                });
-            }
-            if let Some(i) = borrar {
-                self.borrado_pendiente = Some(BorradoPendiente::Forma(i));
-            }
-
-            // Add button at bottom, with dropdown
-            ui.horizontal(|ui| {
-                egui::menu::menu_button(
-                    ui,
-                    egui::RichText::new(self.tx().agregar).size(18.0),
-                    |ui| {
-                        fn add_forma(state: &mut SharedState, tipo: FormaTipo) {
-                            let n = state.formas.len() + 1;
-                            let mut f =
-                                FormaData::new(tipo, state.tex_size, format!("Forma {}", n));
-                            f.posicion[0] = state.formas.len() as f32 * 1.5;
-                            state.formas.push(f);
-                            state.forma_activa = state.formas.len() - 1;
+                let mut borrar: Option<usize> = None;
+                for i in 0..state.formas.len() {
+                    let activa = state.forma_activa == i;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(activa, &state.formas[i].nombre)
+                            .clicked()
+                        {
+                            state.forma_activa = i;
+                        }
+                        let badge = match state.formas[i].tipo {
+                            FormaTipo::Cubo => self.tx().cubo,
+                            FormaTipo::Cuboide => self.tx().cuboide,
+                            FormaTipo::PirCuadrada => self.tx().piramide,
+                            FormaTipo::Esfera => self.tx().esfera,
+                            FormaTipo::Cilindro => self.tx().cilindro,
+                            FormaTipo::Cono => self.tx().cono,
+                            FormaTipo::Capsula => self.tx().capsula,
+                            FormaTipo::Plano => self.tx().plano,
+                        };
+                        ui.label(badge);
+                        if ui.button("X").clicked() && state.formas.len() > 1 {
+                            borrar = Some(i);
+                        }
+                        if ui.button("+").clicked() {
+                            let mut f = state.formas[i].clone();
+                            f.nombre = format!("{} (copia)", f.nombre);
+                            f.posicion[0] += 1.5;
+                            state.formas.insert(i + 1, f);
+                            state.forma_activa = i + 1;
                             state.shape_dirty = true;
                             state.dirty = true;
                         }
-                        if ui.button(self.tx().cubo).clicked() {
-                            add_forma(state, FormaTipo::Cubo);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().cuboide).clicked() {
-                            add_forma(state, FormaTipo::Cuboide);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().piramide).clicked() {
-                            add_forma(state, FormaTipo::PirCuadrada);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().esfera).clicked() {
-                            add_forma(state, FormaTipo::Esfera);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().cilindro).clicked() {
-                            add_forma(state, FormaTipo::Cilindro);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().cono).clicked() {
-                            add_forma(state, FormaTipo::Cono);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().capsula).clicked() {
-                            add_forma(state, FormaTipo::Capsula);
-                            ui.close_menu();
-                        }
-                        if ui.button(self.tx().plano).clicked() {
-                            add_forma(state, FormaTipo::Plano);
-                            ui.close_menu();
-                        }
-                    },
-                );
-            });
+                    });
+                }
+                if let Some(i) = borrar {
+                    self.borrado_pendiente = Some(BorradoPendiente::Forma(i));
+                }
 
-            ui.separator();
-            encabezado(ui, self.tx().forma_activa);
-            ui.separator();
+                // Add button at bottom, with dropdown
+                ui.horizontal(|ui| {
+                    egui::menu::menu_button(
+                        ui,
+                        egui::RichText::new(self.tx().agregar).size(18.0),
+                        |ui| {
+                            fn add_forma(state: &mut SharedState, tipo: FormaTipo) {
+                                let n = state.formas.len() + 1;
+                                let mut f =
+                                    FormaData::new(tipo, state.tex_size, format!("Forma {}", n));
+                                f.posicion[0] = state.formas.len() as f32 * 1.5;
+                                state.formas.push(f);
+                                state.forma_activa = state.formas.len() - 1;
+                                state.shape_dirty = true;
+                                state.dirty = true;
+                            }
+                            if ui.button(self.tx().cubo).clicked() {
+                                add_forma(state, FormaTipo::Cubo);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().cuboide).clicked() {
+                                add_forma(state, FormaTipo::Cuboide);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().piramide).clicked() {
+                                add_forma(state, FormaTipo::PirCuadrada);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().esfera).clicked() {
+                                add_forma(state, FormaTipo::Esfera);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().cilindro).clicked() {
+                                add_forma(state, FormaTipo::Cilindro);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().cono).clicked() {
+                                add_forma(state, FormaTipo::Cono);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().capsula).clicked() {
+                                add_forma(state, FormaTipo::Capsula);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx().plano).clicked() {
+                                add_forma(state, FormaTipo::Plano);
+                                ui.close_menu();
+                            }
+                        },
+                    );
+                });
 
-            if state.formas.is_empty() {
-                return;
-            }
-            let a = state.forma_activa;
-            let forma = &mut state.formas[a];
-            let mut changed = false;
+                ui.separator();
+                encabezado(ui, self.tx().forma_activa);
+                ui.separator();
 
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if forma.bloqueada {
-                        self.tx().desbloquear
-                    } else {
-                        self.tx().bloquear
-                    })
-                    .clicked()
-                {
-                    forma.bloqueada = !forma.bloqueada;
+                if state.formas.is_empty() {
+                    return;
                 }
-                if ui
-                    .button(if forma.oculta {
-                        self.tx().mostrar
-                    } else {
-                        self.tx().ocultar
-                    })
-                    .clicked()
-                {
-                    forma.oculta = !forma.oculta;
-                }
-            });
-            ui.separator();
+                let a = state.forma_activa;
+                let forma = &mut state.formas[a];
+                let mut changed = false;
 
-            if forma.bloqueada {
-                ui.label(self.tx().bloqueada);
-                return;
-            }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if forma.bloqueada {
+                            self.tx().desbloquear
+                        } else {
+                            self.tx().bloquear
+                        })
+                        .clicked()
+                    {
+                        forma.bloqueada = !forma.bloqueada;
+                    }
+                    if ui
+                        .button(if forma.oculta {
+                            self.tx().mostrar
+                        } else {
+                            self.tx().ocultar
+                        })
+                        .clicked()
+                    {
+                        forma.oculta = !forma.oculta;
+                    }
+                });
+                ui.separator();
 
-            ui.horizontal(|ui| {
-                ui.label(self.tx().nombre);
-                ui.text_edit_singleline(&mut forma.nombre);
-            });
+                if forma.bloqueada {
+                    ui.label(self.tx().bloqueada);
+                    return;
+                }
 
-            ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(self.tx().nombre);
+                    ui.text_edit_singleline(&mut forma.nombre);
+                });
 
-            // Posición
-            subencabezado(ui, self.tx().posicion);
-            ui.horizontal(|ui| {
-                let change = |v: &mut f32, delta: f32| {
-                    *v = ((*v + delta) * 10.0).round() / 10.0;
-                };
-                ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut forma.posicion[0], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut forma.posicion[0])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut forma.posicion[0], 0.1);
-                }
-                ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut forma.posicion[1], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut forma.posicion[1])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut forma.posicion[1], 0.1);
-                }
-                ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut forma.posicion[2], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut forma.posicion[2])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut forma.posicion[2], 0.1);
-                }
-            });
+                ui.separator();
 
-            ui.separator();
+                // Posición
+                subencabezado(ui, self.tx().posicion);
+                ui.horizontal(|ui| {
+                    let change = |v: &mut f32, delta: f32| {
+                        *v = ((*v + delta) * 10.0).round() / 10.0;
+                    };
+                    ui.label(self.tx().x);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut forma.posicion[0], -0.1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut forma.posicion[0])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut forma.posicion[0], 0.1);
+                    }
+                    ui.label(self.tx().y);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut forma.posicion[1], -0.1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut forma.posicion[1])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut forma.posicion[1], 0.1);
+                    }
+                    ui.label(self.tx().z);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut forma.posicion[2], -0.1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut forma.posicion[2])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut forma.posicion[2], 0.1);
+                    }
+                });
 
-            // Rotación (grados en UI, radianes internos)
-            subencabezado(ui, self.tx().rotacion);
-            let mut rot_deg = [
-                forma.rotacion[0].to_degrees(),
-                forma.rotacion[1].to_degrees(),
-                forma.rotacion[2].to_degrees(),
-            ];
-            let old_rot = rot_deg;
-            ui.horizontal(|ui| {
-                let change = |v: &mut f32, delta: f32| {
-                    *v = ((*v + delta) * 10.0).round() / 10.0;
-                };
-                ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[0], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[0])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[0], 1.0);
-                }
-                ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[1], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[1])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[1], 1.0);
-                }
-                ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[2], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[2])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[2], 1.0);
-                }
-            });
-            if rot_deg != old_rot {
-                forma.rotacion = [
-                    rot_deg[0].to_radians(),
-                    rot_deg[1].to_radians(),
-                    rot_deg[2].to_radians(),
+                ui.separator();
+
+                // Rotación (grados en UI, radianes internos)
+                subencabezado(ui, self.tx().rotacion);
+                let mut rot_deg = [
+                    forma.rotacion[0].to_degrees(),
+                    forma.rotacion[1].to_degrees(),
+                    forma.rotacion[2].to_degrees(),
                 ];
-            }
+                let old_rot = rot_deg;
+                ui.horizontal(|ui| {
+                    let change = |v: &mut f32, delta: f32| {
+                        *v = ((*v + delta) * 10.0).round() / 10.0;
+                    };
+                    ui.label(self.tx().x);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[0], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[0])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[0], 1.0);
+                    }
+                    ui.label(self.tx().y);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[1], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[1])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[1], 1.0);
+                    }
+                    ui.label(self.tx().z);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[2], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[2])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[2], 1.0);
+                    }
+                });
+                if rot_deg != old_rot {
+                    forma.rotacion = [
+                        rot_deg[0].to_radians(),
+                        rot_deg[1].to_radians(),
+                        rot_deg[2].to_radians(),
+                    ];
+                }
 
-            ui.separator();
+                ui.separator();
 
-            let tx = self.tx();
+                let tx = self.tx();
 
-            // Parámetros según tipo. Cada fila es la misma pieza de interfaz,
-            // así que vive en `param_f32` / `param_segmentos` en vez de estar
-            // copiada para cada forma.
-            match forma.tipo {
-                FormaTipo::Cubo => {
-                    if self.param_f32(ui, tx.escala, &mut forma.cubo_escala) {
-                        forma.actualizar_vertices();
-                        changed = true;
+                // Parámetros según tipo. Cada fila es la misma pieza de interfaz,
+                // así que vive en `param_f32` / `param_segmentos` en vez de estar
+                // copiada para cada forma.
+                match forma.tipo {
+                    FormaTipo::Cubo => {
+                        if self.param_f32(ui, tx.escala, &mut forma.cubo_escala) {
+                            forma.actualizar_vertices();
+                            changed = true;
+                        }
+                    }
+                    FormaTipo::Cuboide => {
+                        let mut c = self.param_f32(ui, tx.ancho, &mut forma.cuboide_ancho);
+                        c |= self.param_f32(ui, tx.alto, &mut forma.cuboide_alto);
+                        c |= self.param_f32(ui, tx.profundo, &mut forma.cuboide_profundo);
+                        if c {
+                            forma.actualizar_vertices();
+                            changed = true;
+                        }
+                    }
+                    FormaTipo::PirCuadrada => {
+                        if self.param_f32(ui, tx.escala, &mut forma.pyramid_scale) {
+                            forma.actualizar_vertices();
+                            changed = true;
+                        }
+                    }
+                    FormaTipo::Esfera => {
+                        let mut c = self.param_f32(ui, tx.radio, &mut forma.esfera_radio);
+                        c |= self.param_segmentos(ui, &mut forma.segmentos);
+                        changed |= c;
+                    }
+                    FormaTipo::Cilindro => {
+                        let mut c = self.param_f32(ui, tx.radio, &mut forma.cilindro_radio);
+                        c |= self.param_f32(ui, tx.alto, &mut forma.cilindro_alto);
+                        c |= self.param_segmentos(ui, &mut forma.segmentos);
+                        changed |= c;
+                    }
+                    FormaTipo::Cono => {
+                        let mut c = self.param_f32(ui, tx.radio_base, &mut forma.cono_radio);
+                        c |= self.param_f32(ui, tx.alto, &mut forma.cono_alto);
+                        c |= self.param_segmentos(ui, &mut forma.segmentos);
+                        changed |= c;
+                    }
+                    FormaTipo::Capsula => {
+                        let mut c = self.param_f32(ui, tx.ancho, &mut forma.capsula_ancho);
+                        c |= self.param_f32(ui, tx.alto, &mut forma.capsula_alto);
+                        c |= self.param_segmentos(ui, &mut forma.segmentos);
+                        changed |= c;
+                    }
+                    FormaTipo::Plano => {
+                        let mut c = self.param_f32(ui, tx.ancho, &mut forma.plano_ancho);
+                        c |= self.param_f32(ui, tx.alto, &mut forma.plano_alto);
+                        changed |= c;
                     }
                 }
-                FormaTipo::Cuboide => {
-                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.cuboide_ancho);
-                    c |= self.param_f32(ui, tx.alto, &mut forma.cuboide_alto);
-                    c |= self.param_f32(ui, tx.profundo, &mut forma.cuboide_profundo);
-                    if c {
-                        forma.actualizar_vertices();
-                        changed = true;
-                    }
-                }
-                FormaTipo::PirCuadrada => {
-                    if self.param_f32(ui, tx.escala, &mut forma.pyramid_scale) {
-                        forma.actualizar_vertices();
-                        changed = true;
-                    }
-                }
-                FormaTipo::Esfera => {
-                    let mut c = self.param_f32(ui, tx.radio, &mut forma.esfera_radio);
-                    c |= self.param_segmentos(ui, &mut forma.segmentos);
-                    changed |= c;
-                }
-                FormaTipo::Cilindro => {
-                    let mut c = self.param_f32(ui, tx.radio, &mut forma.cilindro_radio);
-                    c |= self.param_f32(ui, tx.alto, &mut forma.cilindro_alto);
-                    c |= self.param_segmentos(ui, &mut forma.segmentos);
-                    changed |= c;
-                }
-                FormaTipo::Cono => {
-                    let mut c = self.param_f32(ui, tx.radio_base, &mut forma.cono_radio);
-                    c |= self.param_f32(ui, tx.alto, &mut forma.cono_alto);
-                    c |= self.param_segmentos(ui, &mut forma.segmentos);
-                    changed |= c;
-                }
-                FormaTipo::Capsula => {
-                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.capsula_ancho);
-                    c |= self.param_f32(ui, tx.alto, &mut forma.capsula_alto);
-                    c |= self.param_segmentos(ui, &mut forma.segmentos);
-                    changed |= c;
-                }
-                FormaTipo::Plano => {
-                    let mut c = self.param_f32(ui, tx.ancho, &mut forma.plano_ancho);
-                    c |= self.param_f32(ui, tx.alto, &mut forma.plano_alto);
-                    changed |= c;
-                }
-            }
 
-            ui.separator();
-            subencabezado(ui, tx.material);
-            let mat_old = forma.material;
-            ui.horizontal(|ui| {
-                for (tipo, texto) in [
-                    (MaterialTipo::Plastico, tx.mat_plastico),
-                    (MaterialTipo::Metal, tx.mat_metal),
-                    (MaterialTipo::Mate, tx.mat_mate),
-                    (MaterialTipo::Espejo, tx.mat_espejo),
-                ] {
-                    if boton_pestana(ui, forma.material == tipo, texto).clicked() {
-                        forma.material = tipo;
+                ui.separator();
+                subencabezado(ui, tx.material);
+                let mat_old = forma.material;
+                ui.horizontal(|ui| {
+                    for (tipo, texto) in [
+                        (MaterialTipo::Plastico, tx.mat_plastico),
+                        (MaterialTipo::Metal, tx.mat_metal),
+                        (MaterialTipo::Mate, tx.mat_mate),
+                        (MaterialTipo::Espejo, tx.mat_espejo),
+                    ] {
+                        if boton_pestana(ui, forma.material == tipo, texto).clicked() {
+                            forma.material = tipo;
+                        }
                     }
+                });
+                if forma.material != mat_old {
+                    state.shape_dirty = true;
+                    state.dirty = true;
+                }
+
+                subencabezado(ui, self.tx().transparencia);
+                if ui
+                    .add(egui::Slider::new(&mut forma.transparencia, 0.0..=1.0).show_value(true))
+                    .changed()
+                {
+                    state.shape_dirty = true;
+                    state.dirty = true;
+                }
+
+                if changed {
+                    state.shape_dirty = true;
+                    state.dirty = true;
                 }
             });
-            if forma.material != mat_old {
-                state.shape_dirty = true;
-                state.dirty = true;
-            }
-
-            subencabezado(ui, self.tx().transparencia);
-            if ui
-                .add(egui::Slider::new(&mut forma.transparencia, 0.0..=1.0).show_value(true))
-                .changed()
-            {
-                state.shape_dirty = true;
-                state.dirty = true;
-            }
-
-            if changed {
-                state.shape_dirty = true;
-                state.dirty = true;
-            }
-        });
     }
 
     fn ui_grupos(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            encabezado(ui, self.tx().agrupaciones);
-            ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().agrupaciones);
+                ui.separator();
 
-            // Lista de grupos
-            let mut borrar: Option<usize> = None;
-            for i in 0..state.grupos.len() {
+                // Lista de grupos
+                let mut borrar: Option<usize> = None;
+                for i in 0..state.grupos.len() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.grupo_activo == i, &state.grupos[i].nombre)
+                            .clicked()
+                        {
+                            self.grupo_activo = i;
+                        }
+                        if ui.button("X").clicked() {
+                            borrar = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = borrar {
+                    self.borrado_pendiente = Some(BorradoPendiente::Grupo(i));
+                }
+                if ui.button(self.tx().nuevo_grupo).clicked() {
+                    self.grupo_activo = state.crear_grupo();
+                }
+
+                ui.separator();
+
+                if state.grupos.is_empty() {
+                    ui.label(self.tx().ninguno);
+                    return;
+                }
+                let g = self.grupo_activo.min(state.grupos.len() - 1);
+                self.grupo_activo = g;
+                let grupo = &mut state.grupos[g];
+
+                encabezado(ui, &grupo.nombre);
+                ui.label(self.tx().nombre);
+                ui.text_edit_singleline(&mut grupo.nombre);
+
+                ui.separator();
+                ui.label(self.tx().bloquear_direccion);
+
+                // Posición del grupo
+                subencabezado(ui, self.tx().posicion);
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.grupo_activo == i, &state.grupos[i].nombre)
-                        .clicked()
-                    {
-                        self.grupo_activo = i;
+                    let change =
+                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
+                    ui.label(self.tx().x);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.posicion[0], -0.1);
                     }
-                    if ui.button("X").clicked() {
-                        borrar = Some(i);
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.posicion[0])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.posicion[0], 0.1);
+                    }
+                    ui.label(self.tx().y);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.posicion[1], -0.1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.posicion[1])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.posicion[1], 0.1);
+                    }
+                    ui.label(self.tx().z);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.posicion[2], -0.1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.posicion[2])
+                            .speed(0.05)
+                            .range(-10.0..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.posicion[2], 0.1);
                     }
                 });
-            }
-            if let Some(i) = borrar {
-                self.borrado_pendiente = Some(BorradoPendiente::Grupo(i));
-            }
-            if ui.button(self.tx().nuevo_grupo).clicked() {
-                self.grupo_activo = state.crear_grupo();
-            }
 
-            ui.separator();
+                ui.separator();
 
-            if state.grupos.is_empty() {
-                ui.label(self.tx().ninguno);
-                return;
-            }
-            let g = self.grupo_activo.min(state.grupos.len() - 1);
-            self.grupo_activo = g;
-            let grupo = &mut state.grupos[g];
-
-            encabezado(ui, &grupo.nombre);
-            ui.label(self.tx().nombre);
-            ui.text_edit_singleline(&mut grupo.nombre);
-
-            ui.separator();
-            ui.label(self.tx().bloquear_direccion);
-
-            // Posición del grupo
-            subencabezado(ui, self.tx().posicion);
-            ui.horizontal(|ui| {
-                let change = |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
-                ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.posicion[0], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.posicion[0])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.posicion[0], 0.1);
-                }
-                ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.posicion[1], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.posicion[1])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.posicion[1], 0.1);
-                }
-                ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.posicion[2], -0.1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.posicion[2])
-                        .speed(0.05)
-                        .range(-10.0..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.posicion[2], 0.1);
-                }
-            });
-
-            ui.separator();
-
-            // Rotación del grupo (grados)
-            subencabezado(ui, self.tx().rotacion);
-            let mut rot_deg = [
-                grupo.rotacion[0].to_degrees(),
-                grupo.rotacion[1].to_degrees(),
-                grupo.rotacion[2].to_degrees(),
-            ];
-            let old_rot = rot_deg;
-            ui.horizontal(|ui| {
-                let change = |v: &mut f32, delta: f32| {
-                    *v = ((*v + delta) * 10.0).round() / 10.0;
-                };
-                ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[0], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[0])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[0], 1.0);
-                }
-                ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[1], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[1])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[1], 1.0);
-                }
-                ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut rot_deg[2], -1.0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut rot_deg[2])
-                        .speed(0.5)
-                        .range(-180.0..=180.0)
-                        .suffix("°"),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut rot_deg[2], 1.0);
-                }
-            });
-            if rot_deg != old_rot {
-                grupo.rotacion = [
-                    rot_deg[0].to_radians(),
-                    rot_deg[1].to_radians(),
-                    rot_deg[2].to_radians(),
+                // Rotación del grupo (grados)
+                subencabezado(ui, self.tx().rotacion);
+                let mut rot_deg = [
+                    grupo.rotacion[0].to_degrees(),
+                    grupo.rotacion[1].to_degrees(),
+                    grupo.rotacion[2].to_degrees(),
                 ];
-                state.dirty = true;
-            }
+                let old_rot = rot_deg;
+                ui.horizontal(|ui| {
+                    let change = |v: &mut f32, delta: f32| {
+                        *v = ((*v + delta) * 10.0).round() / 10.0;
+                    };
+                    ui.label(self.tx().x);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[0], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[0])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[0], 1.0);
+                    }
+                    ui.label(self.tx().y);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[1], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[1])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[1], 1.0);
+                    }
+                    ui.label(self.tx().z);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut rot_deg[2], -1.0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut rot_deg[2])
+                            .speed(0.5)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut rot_deg[2], 1.0);
+                    }
+                });
+                if rot_deg != old_rot {
+                    grupo.rotacion = [
+                        rot_deg[0].to_radians(),
+                        rot_deg[1].to_radians(),
+                        rot_deg[2].to_radians(),
+                    ];
+                    state.dirty = true;
+                }
 
-            ui.separator();
+                ui.separator();
 
-            // Escala del grupo
-            subencabezado(ui, self.tx().escala);
-            let old_escala = grupo.escala;
-            ui.horizontal(|ui| {
-                let change = |v: &mut f32, delta: f32| {
-                    *v = ((*v + delta) * 100.0).round() / 100.0;
-                };
-                ui.label(self.tx().x);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.escala[0], -0.05);
+                // Escala del grupo
+                subencabezado(ui, self.tx().escala);
+                let old_escala = grupo.escala;
+                ui.horizontal(|ui| {
+                    let change = |v: &mut f32, delta: f32| {
+                        *v = ((*v + delta) * 100.0).round() / 100.0;
+                    };
+                    ui.label(self.tx().x);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.escala[0], -0.05);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.escala[0])
+                            .speed(0.01)
+                            .range(0.1..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.escala[0], 0.05);
+                    }
+                    ui.label(self.tx().y);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.escala[1], -0.05);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.escala[1])
+                            .speed(0.01)
+                            .range(0.1..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.escala[1], 0.05);
+                    }
+                    ui.label(self.tx().z);
+                    if self.btn_repeat(ui, "−") {
+                        change(&mut grupo.escala[2], -0.05);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut grupo.escala[2])
+                            .speed(0.01)
+                            .range(0.1..=10.0),
+                    );
+                    if self.btn_repeat(ui, "+") {
+                        change(&mut grupo.escala[2], 0.05);
+                    }
+                });
+                if grupo.escala != old_escala {
+                    state.dirty = true;
                 }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.escala[0])
-                        .speed(0.01)
-                        .range(0.1..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.escala[0], 0.05);
+
+                ui.separator();
+
+                // Miembros del grupo
+                ui.label(self.tx().miembros);
+                let miembro_count = state.formas.iter().filter(|f| f.grupo == Some(g)).count();
+                if miembro_count == 0 {
+                    ui.label(self.tx().ninguno);
                 }
-                ui.label(self.tx().y);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.escala[1], -0.05);
+                for fi in 0..state.formas.len() {
+                    if state.formas[fi].grupo == Some(g) {
+                        ui.horizontal(|ui| {
+                            ui.label(&state.formas[fi].nombre);
+                            if ui.button(self.tx().quitar_del_grupo).clicked() {
+                                state.asignar_grupo(fi, None);
+                                state.shape_dirty = true;
+                                state.dirty = true;
+                            }
+                        });
+                    }
                 }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.escala[1])
-                        .speed(0.01)
-                        .range(0.1..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.escala[1], 0.05);
+
+                ui.separator();
+
+                // Añadir formas del grupo (las que no tienen grupo)
+                ui.label(self.tx().anadir_a_grupo);
+                for fi in 0..state.formas.len() {
+                    if state.formas[fi].grupo.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.label(&state.formas[fi].nombre);
+                            if ui.button("+").clicked() {
+                                state.asignar_grupo(fi, Some(g));
+                                state.shape_dirty = true;
+                                state.dirty = true;
+                            }
+                        });
+                    }
                 }
-                ui.label(self.tx().z);
-                if self.btn_repeat(ui, "−") {
-                    change(&mut grupo.escala[2], -0.05);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut grupo.escala[2])
-                        .speed(0.01)
-                        .range(0.1..=10.0),
-                );
-                if self.btn_repeat(ui, "+") {
-                    change(&mut grupo.escala[2], 0.05);
-                }
+
+                ui.separator();
+                ui.separator();
             });
-            if grupo.escala != old_escala {
-                state.dirty = true;
-            }
-
-            ui.separator();
-
-            // Miembros del grupo
-            ui.label(self.tx().miembros);
-            let miembro_count = state.formas.iter().filter(|f| f.grupo == Some(g)).count();
-            if miembro_count == 0 {
-                ui.label(self.tx().ninguno);
-            }
-            for fi in 0..state.formas.len() {
-                if state.formas[fi].grupo == Some(g) {
-                    ui.horizontal(|ui| {
-                        ui.label(&state.formas[fi].nombre);
-                        if ui.button(self.tx().quitar_del_grupo).clicked() {
-                            state.asignar_grupo(fi, None);
-                            state.shape_dirty = true;
-                            state.dirty = true;
-                        }
-                    });
-                }
-            }
-
-            ui.separator();
-
-            // Añadir formas del grupo (las que no tienen grupo)
-            ui.label(self.tx().anadir_a_grupo);
-            for fi in 0..state.formas.len() {
-                if state.formas[fi].grupo.is_none() {
-                    ui.horizontal(|ui| {
-                        ui.label(&state.formas[fi].nombre);
-                        if ui.button("+").clicked() {
-                            state.asignar_grupo(fi, Some(g));
-                            state.shape_dirty = true;
-                            state.dirty = true;
-                        }
-                    });
-                }
-            }
-
-            ui.separator();
-            ui.separator();
-        });
     }
 
     fn ui_avanzado(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            encabezado(ui, self.tx().lienzo);
-            ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().lienzo);
+                ui.separator();
 
-            subencabezado(ui, self.tx().tam_lienzo);
-            let old_size = state.tex_size;
-            let opciones = [8usize, 16, 32];
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for &op in &opciones {
-                    let texto = format!("{}×{}", op, op);
-                    if boton_pestana(ui, state.tex_size == op, &texto).clicked() {
-                        state.tex_size = op;
+                subencabezado(ui, self.tx().tam_lienzo);
+                let old_size = state.tex_size;
+                let opciones = [8usize, 16, 32];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for &op in &opciones {
+                        let texto = format!("{}×{}", op, op);
+                        if boton_pestana(ui, state.tex_size == op, &texto).clicked() {
+                            state.tex_size = op;
+                        }
+                    }
+                });
+                if state.tex_size != old_size {
+                    for forma in &mut state.formas {
+                        redimensionar_pixeles(&mut forma.pixeles, old_size, state.tex_size);
+                    }
+                    state.res_dirty = true;
+                    state.dirty = true;
+                }
+
+                ui.separator();
+
+                subencabezado(ui, self.tx().colores_paleta);
+                let mut edit_idx = None;
+                ui.horizontal(|ui| {
+                    for (i, &c) in state.paleta.iter().enumerate() {
+                        let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                        let (id, rect) = ui.allocate_space(egui::vec2(28.0, 28.0));
+                        let resp = ui.interact(rect, id, egui::Sense::click());
+                        let editando = self.editing_paleta == Some(i);
+                        ui.painter().rect_filled(rect, 6.0, color);
+                        let borde = if editando {
+                            egui::Stroke::new(2.0, ACENTO)
+                        } else if resp.hovered() {
+                            egui::Stroke::new(1.5, TEXTO_SUAVE)
+                        } else {
+                            egui::Stroke::new(1.0, BORDE)
+                        };
+                        ui.painter().rect_stroke(rect, 6.0, borde);
+                        if resp.clicked() {
+                            edit_idx = Some(i);
+                        }
+                    }
+                });
+                if let Some(idx) = edit_idx {
+                    self.editing_paleta = Some(idx);
+                }
+
+                if let Some(idx) = self.editing_paleta {
+                    let mut open = true;
+                    let mut c32 = egui::Color32::from_rgb(
+                        state.paleta[idx][0],
+                        state.paleta[idx][1],
+                        state.paleta[idx][2],
+                    );
+                    egui::Window::new(format!("{} #{}", self.tx().selector_color, idx + 1))
+                        .open(&mut open)
+                        .default_width(300.0)
+                        .show(ui.ctx(), |ui| {
+                            ui.spacing_mut().slider_width = ui.available_width() - 10.0;
+                            if egui::color_picker::color_picker_color32(
+                                ui,
+                                &mut c32,
+                                egui::color_picker::Alpha::Opaque,
+                            ) {
+                                state.paleta[idx] = [c32[0], c32[1], c32[2], 255];
+                            }
+                        });
+                    if !open {
+                        self.editing_paleta = None;
                     }
                 }
-            });
-            if state.tex_size != old_size {
-                for forma in &mut state.formas {
-                    redimensionar_pixeles(&mut forma.pixeles, old_size, state.tex_size);
-                }
-                state.res_dirty = true;
-                state.dirty = true;
-            }
 
-            ui.separator();
+                ui.separator();
 
-            subencabezado(ui, self.tx().colores_paleta);
-            let mut edit_idx = None;
-            ui.horizontal(|ui| {
-                for (i, &c) in state.paleta.iter().enumerate() {
-                    let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
-                    let (id, rect) = ui.allocate_space(egui::vec2(28.0, 28.0));
-                    let resp = ui.interact(rect, id, egui::Sense::click());
-                    let editando = self.editing_paleta == Some(i);
-                    ui.painter().rect_filled(rect, 6.0, color);
-                    let borde = if editando {
-                        egui::Stroke::new(2.0, ACENTO)
-                    } else if resp.hovered() {
-                        egui::Stroke::new(1.5, TEXTO_SUAVE)
-                    } else {
-                        egui::Stroke::new(1.0, BORDE)
-                    };
-                    ui.painter().rect_stroke(rect, 6.0, borde);
-                    if resp.clicked() {
-                        edit_idx = Some(i);
-                    }
-                }
-            });
-            if let Some(idx) = edit_idx {
-                self.editing_paleta = Some(idx);
-            }
-
-            if let Some(idx) = self.editing_paleta {
-                let mut open = true;
+                subencabezado(ui, self.tx().color_relleno);
                 let mut c32 = egui::Color32::from_rgb(
-                    state.paleta[idx][0],
-                    state.paleta[idx][1],
-                    state.paleta[idx][2],
+                    state.fill_color[0],
+                    state.fill_color[1],
+                    state.fill_color[2],
                 );
-                egui::Window::new(format!("{} #{}", self.tx().selector_color, idx + 1))
-                    .open(&mut open)
-                    .default_width(300.0)
-                    .show(ui.ctx(), |ui| {
-                        ui.spacing_mut().slider_width = ui.available_width() - 10.0;
-                        if egui::color_picker::color_picker_color32(
-                            ui,
-                            &mut c32,
-                            egui::color_picker::Alpha::Opaque,
-                        ) {
-                            state.paleta[idx] = [c32[0], c32[1], c32[2], 255];
-                        }
-                    });
-                if !open {
-                    self.editing_paleta = None;
+                let (id, rect) = ui.allocate_space(egui::vec2(34.0, 30.0));
+                let resp = ui.interact(rect, id, egui::Sense::click());
+                ui.painter().rect_filled(rect, 6.0, c32);
+                let borde = if resp.hovered() {
+                    egui::Stroke::new(1.5, TEXTO_SUAVE)
+                } else {
+                    egui::Stroke::new(1.0, BORDE)
+                };
+                ui.painter().rect_stroke(rect, 6.0, borde);
+                if resp.clicked() {
+                    self.show_fill_picker = true;
                 }
-            }
 
-            ui.separator();
+                if self.show_fill_picker {
+                    let mut win_open = true;
+                    egui::Window::new(self.tx().color_relleno)
+                        .open(&mut win_open)
+                        .default_width(300.0)
+                        .show(ui.ctx(), |ui| {
+                            ui.spacing_mut().slider_width = ui.available_width() - 10.0;
+                            if egui::color_picker::color_picker_color32(
+                                ui,
+                                &mut c32,
+                                egui::color_picker::Alpha::Opaque,
+                            ) {
+                                state.fill_color = [c32[0], c32[1], c32[2], 255];
+                            }
+                        });
+                    if !win_open {
+                        self.show_fill_picker = false;
+                    }
+                }
 
-            subencabezado(ui, self.tx().color_relleno);
-            let mut c32 = egui::Color32::from_rgb(
-                state.fill_color[0],
-                state.fill_color[1],
-                state.fill_color[2],
-            );
-            let (id, rect) = ui.allocate_space(egui::vec2(34.0, 30.0));
-            let resp = ui.interact(rect, id, egui::Sense::click());
-            ui.painter().rect_filled(rect, 6.0, c32);
-            let borde = if resp.hovered() {
-                egui::Stroke::new(1.5, TEXTO_SUAVE)
-            } else {
-                egui::Stroke::new(1.0, BORDE)
-            };
-            ui.painter().rect_stroke(rect, 6.0, borde);
-            if resp.clicked() {
-                self.show_fill_picker = true;
-            }
-
-            if self.show_fill_picker {
-                let mut win_open = true;
-                egui::Window::new(self.tx().color_relleno)
-                    .open(&mut win_open)
-                    .default_width(300.0)
-                    .show(ui.ctx(), |ui| {
-                        ui.spacing_mut().slider_width = ui.available_width() - 10.0;
-                        if egui::color_picker::color_picker_color32(
-                            ui,
-                            &mut c32,
-                            egui::color_picker::Alpha::Opaque,
-                        ) {
-                            state.fill_color = [c32[0], c32[1], c32[2], 255];
-                        }
-                    });
-                if !win_open {
-                    self.show_fill_picker = false;
-                }
-            }
-
-            ui.separator();
-            subencabezado(ui, self.tx().idioma);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if boton_pestana(ui, self.lang == Lang::Es, "Español").clicked() {
-                    self.lang = Lang::Es;
-                }
-                if boton_pestana(ui, self.lang == Lang::En, "English").clicked() {
-                    self.lang = Lang::En;
-                }
-                if boton_pestana(ui, self.lang == Lang::Fr, "Français").clicked() {
-                    self.lang = Lang::Fr;
-                }
+                ui.separator();
+                subencabezado(ui, self.tx().idioma);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if boton_pestana(ui, self.lang == Lang::Es, "Español").clicked() {
+                        self.lang = Lang::Es;
+                    }
+                    if boton_pestana(ui, self.lang == Lang::En, "English").clicked() {
+                        self.lang = Lang::En;
+                    }
+                    if boton_pestana(ui, self.lang == Lang::Fr, "Français").clicked() {
+                        self.lang = Lang::Fr;
+                    }
+                });
             });
-        });
     }
 
     fn ui_proyecto(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            encabezado(ui, self.tx().proyecto);
-            ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().proyecto);
+                ui.separator();
 
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", self.tx().nombre));
-                ui.text_edit_singleline(&mut state.project_name);
-            });
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", self.tx().nombre));
+                    ui.text_edit_singleline(&mut state.project_name);
+                });
 
-            ui.horizontal_wrapped(|ui| {
-                if boton_primario(ui, self.tx().guardar).clicked() {
-                    self.abrir_dialogo(ModoDialogo::Guardar, state);
-                }
-                if ui.button(self.tx().guardar_cambios).clicked() {
-                    if let Some(path) = state.project_path.clone() {
-                        match guardar_proyecto(state, &path) {
-                            Ok(msg) => state.mensaje = msg,
-                            Err(e) => state.mensaje = format!("Error: {}", e),
-                        }
-                    } else {
-                        state.mensaje = format!("Primero usa \"{}\".", self.tx().guardar);
+                ui.horizontal_wrapped(|ui| {
+                    if boton_primario(ui, self.tx().guardar).clicked() {
+                        self.abrir_dialogo(ModoDialogo::Guardar, state);
                     }
-                }
-                if ui.button(self.tx().cargar).clicked() {
-                    self.abrir_dialogo(ModoDialogo::Abrir, state);
-                }
-            });
+                    if ui.button(self.tx().guardar_cambios).clicked() {
+                        if let Some(path) = state.project_path.clone() {
+                            match guardar_proyecto(state, &path) {
+                                Ok(msg) => state.mensaje = msg,
+                                Err(e) => state.mensaje = format!("Error: {}", e),
+                            }
+                        } else {
+                            state.mensaje = format!("Primero usa \"{}\".", self.tx().guardar);
+                        }
+                    }
+                    if ui.button(self.tx().cargar).clicked() {
+                        self.abrir_dialogo(ModoDialogo::Abrir, state);
+                    }
+                });
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(self.tx().autoguardado);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if boton_pestana(ui, self.autosave_activo, "ON").clicked() {
-                    self.autosave_activo = true;
-                    self.autosave_pend = false;
-                }
-                if boton_pestana(ui, !self.autosave_activo, "OFF").clicked() {
-                    self.autosave_activo = false;
-                    self.autosave_pend = false;
-                }
-            });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(self.tx().autoguardado);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if boton_pestana(ui, self.autosave_activo, "ON").clicked() {
+                        self.autosave_activo = true;
+                        self.autosave_pend = false;
+                    }
+                    if boton_pestana(ui, !self.autosave_activo, "OFF").clicked() {
+                        self.autosave_activo = false;
+                        self.autosave_pend = false;
+                    }
+                });
 
-            ui.separator();
-            subencabezado(ui, self.tx().proyectos_guardados);
-            let proyectos = self.proyectos.clone();
-            if proyectos.is_empty() {
-                ui.label(self.tx().ninguno);
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        for nombre in &proyectos {
-                            if ui.selectable_label(false, nombre).clicked() {
-                                let path = proyectos_dir().join(format!("{}.glb", nombre));
-                                match importar_glb(&path) {
-                                    Ok(data) => {
-                                        state.mensaje = cargar_proyecto(state, data, &path);
-                                        self.reiniciar_historial();
+                ui.separator();
+                subencabezado(ui, self.tx().proyectos_guardados);
+                let proyectos = self.proyectos.clone();
+                if proyectos.is_empty() {
+                    ui.label(self.tx().ninguno);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for nombre in &proyectos {
+                                if ui.selectable_label(false, nombre).clicked() {
+                                    let path = proyectos_dir().join(format!("{}.glb", nombre));
+                                    match importar_glb(&path) {
+                                        Ok(data) => {
+                                            state.mensaje = cargar_proyecto(state, data, &path);
+                                            self.reiniciar_historial();
+                                        }
+                                        Err(e) => state.mensaje = e,
                                     }
-                                    Err(e) => state.mensaje = e,
                                 }
                             }
-                        }
-                    });
-            }
-
-            ui.separator();
-            let mut confirmar = self.ajustes.confirmar_borrado;
-            if ui
-                .checkbox(&mut confirmar, self.tx().confirmar_antes_borrar)
-                .changed()
-            {
-                self.ajustes.confirmar_borrado = confirmar;
-                if let Err(e) = guardar_ajustes(&ajustes_path(), &self.ajustes) {
-                    state.mensaje = format!("No se pudieron guardar los ajustes: {}", e);
+                        });
                 }
-            }
 
-            ui.separator();
-            encabezado(ui, self.tx().papelera);
-            // Lo que ya cumplió 48 h desaparece de la vista aunque la app
-            // lleve horas abierta.
-            state.limpiar_papelera();
-            let ahora = ahora_unix();
-            let mut restaurar: Option<usize> = None;
+                ui.separator();
+                let mut confirmar = self.ajustes.confirmar_borrado;
+                if ui
+                    .checkbox(&mut confirmar, self.tx().confirmar_antes_borrar)
+                    .changed()
+                {
+                    self.ajustes.confirmar_borrado = confirmar;
+                    if let Err(e) = guardar_ajustes(&ajustes_path(), &self.ajustes) {
+                        state.mensaje = format!("No se pudieron guardar los ajustes: {}", e);
+                    }
+                }
 
-            if state.papelera.is_empty() {
-                ui.label(egui::RichText::new(self.tx().papelera_vacia).weak());
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for (i, elem) in state.papelera.iter().enumerate() {
-                            let tipo = match elem {
-                                ElementoPapelera::Forma(_) => self.tx().forma,
-                                ElementoPapelera::Grupo(_) => self.tx().agrupaciones,
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{}: {}", tipo, elem.nombre()));
-                                ui.label(
-                                    egui::RichText::new(
-                                        self.tx().horas_restantes.replace(
+                ui.separator();
+                encabezado(ui, self.tx().papelera);
+                // Lo que ya cumplió 48 h desaparece de la vista aunque la app
+                // lleve horas abierta.
+                state.limpiar_papelera();
+                let ahora = ahora_unix();
+                let mut restaurar: Option<usize> = None;
+
+                if state.papelera.is_empty() {
+                    ui.label(egui::RichText::new(self.tx().papelera_vacia).weak());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (i, elem) in state.papelera.iter().enumerate() {
+                                let tipo = match elem {
+                                    ElementoPapelera::Forma(_) => self.tx().forma,
+                                    ElementoPapelera::Grupo(_) => self.tx().agrupaciones,
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{}: {}", tipo, elem.nombre()));
+                                    ui.label(
+                                        egui::RichText::new(self.tx().horas_restantes.replace(
                                             "{}",
                                             &elem.horas_restantes(ahora).to_string(),
-                                        ),
-                                    )
-                                    .weak(),
-                                );
-                                if ui.button(self.tx().restaurar).clicked() {
-                                    restaurar = Some(i);
-                                }
-                            });
-                        }
-                    });
+                                        ))
+                                        .weak(),
+                                    );
+                                    if ui.button(self.tx().restaurar).clicked() {
+                                        restaurar = Some(i);
+                                    }
+                                });
+                            }
+                        });
 
-                if let Some(i) = restaurar {
-                    let nombre = state
-                        .papelera
-                        .get(i)
-                        .map(|e| e.nombre().to_string())
-                        .unwrap_or_default();
-                    restaurar_de_papelera(state, i);
-                    state.mensaje = format!("{}: {}", self.tx().restaurar, nombre);
+                    if let Some(i) = restaurar {
+                        let nombre = state
+                            .papelera
+                            .get(i)
+                            .map(|e| e.nombre().to_string())
+                            .unwrap_or_default();
+                        restaurar_de_papelera(state, i);
+                        state.mensaje = format!("{}: {}", self.tx().restaurar, nombre);
+                    }
+
+                    if self.vaciar_pendiente {
+                        ui.horizontal(|ui| {
+                            ui.label(self.tx().seguro_borrar.replace("{}", self.tx().papelera));
+                            if ui.button(self.tx().borrar).clicked() {
+                                state.papelera.clear();
+                                state.dirty = true;
+                                self.vaciar_pendiente = false;
+                            }
+                            if ui.button(self.tx().cancelar).clicked() {
+                                self.vaciar_pendiente = false;
+                            }
+                        });
+                    } else if ui.button(self.tx().vaciar_papelera).clicked() {
+                        self.vaciar_pendiente = true;
+                    }
                 }
 
-                if self.vaciar_pendiente {
-                    ui.horizontal(|ui| {
-                        ui.label(self.tx().seguro_borrar.replace("{}", self.tx().papelera));
-                        if ui.button(self.tx().borrar).clicked() {
-                            state.papelera.clear();
-                            state.dirty = true;
-                            self.vaciar_pendiente = false;
-                        }
-                        if ui.button(self.tx().cancelar).clicked() {
-                            self.vaciar_pendiente = false;
-                        }
-                    });
-                } else if ui.button(self.tx().vaciar_papelera).clicked() {
-                    self.vaciar_pendiente = true;
+                ui.separator();
+                if !state.mensaje.is_empty() {
+                    ui.label(&state.mensaje);
                 }
-            }
-
-            ui.separator();
-            if !state.mensaje.is_empty() {
-                ui.label(&state.mensaje);
-            }
-        });
-    }
-}
-
-// ============================================================
-// 3D (kiss3d)
-// ============================================================
-fn usar_kiss3d(state: Arc<Mutex<SharedState>>) {
-    use kiss3d::camera::ArcBall;
-    use kiss3d::event::{Action, Key};
-    use kiss3d::light::Light;
-    use kiss3d::nalgebra as na;
-    use kiss3d::scene::SceneNode;
-    use kiss3d::window::Window;
-
-    let mut window = Window::new("Simplified 3D");
-    window.set_light(Light::StickToCamera);
-    let mut camara = ArcBall::new(
-        na::Point3::new(3.0, 2.5, 3.0),
-        na::Point3::new(0.0, 0.0, 0.0),
-    );
-
-    let mut root = window.add_group();
-
-    agregar_cielo(&mut root);
-
-    let mut shape_groups: Vec<ShapeGroup> = vec![];
-    let mut grupo_nodes: Vec<SceneNode> = vec![];
-    let (sg0, gn0) = {
-        let st = state.lock().unwrap();
-        rebuild_shapes(&st.formas, &st.grupos, st.tex_size, &mut root)
-    };
-    shape_groups = sg0;
-    grupo_nodes = gn0;
-
-    let mut prev_count = state.lock().unwrap().formas.len();
-    let mut prev_grupos = state.lock().unwrap().grupos.len();
-
-    while window.render_with_camera(&mut camara) {
-        let mut state_ = state.lock().unwrap();
-
-        if state_.shape_dirty
-            || state_.formas.len() != prev_count
-            || state_.grupos.len() != prev_grupos
-        {
-            for mut sg in shape_groups.drain(..) {
-                sg.group.unlink();
-            }
-            for mut gn in grupo_nodes.drain(..) {
-                gn.unlink();
-            }
-            let (sg, gn) =
-                rebuild_shapes(&state_.formas, &state_.grupos, state_.tex_size, &mut root);
-            shape_groups = sg;
-            grupo_nodes = gn;
-            state_.shape_dirty = false;
-            prev_count = state_.formas.len();
-            prev_grupos = state_.grupos.len();
-        }
-
-        // Update group transforms each frame
-        for (gi, g) in state_.grupos.iter().enumerate() {
-            if gi < grupo_nodes.len() {
-                grupo_nodes[gi].set_local_translation(na::Translation3::new(
-                    g.posicion[0],
-                    g.posicion[1],
-                    g.posicion[2],
-                ));
-                grupo_nodes[gi].set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                    g.rotacion[0],
-                    g.rotacion[1],
-                    g.rotacion[2],
-                ));
-                grupo_nodes[gi].set_local_scale(g.escala[0], g.escala[1], g.escala[2]);
-            }
-        }
-
-        // Update positions and rotations each frame
-        for (i, forma) in state_.formas.iter().enumerate() {
-            if i < shape_groups.len() {
-                shape_groups[i]
-                    .group
-                    .set_local_translation(na::Translation3::new(
-                        forma.posicion[0],
-                        forma.posicion[1],
-                        forma.posicion[2],
-                    ));
-                shape_groups[i]
-                    .group
-                    .set_local_rotation(na::UnitQuaternion::from_euler_angles(
-                        forma.rotacion[0],
-                        forma.rotacion[1],
-                        forma.rotacion[2],
-                    ));
-                shape_groups[i].group.set_visible(!forma.oculta);
-            }
-        }
-
-        // Cambio de resolución (8/16/32): las imágenes de TODAS las formas
-        // cambiaron de tamaño, así que hay que recrear sus texturas en la GPU.
-        // Si solo se hiciera la de la forma activa, las demás quedarían con una
-        // textura de tamaño antiguo y se corromperían al pintarlas luego.
-        if state_.res_dirty {
-            for (i, sg) in shape_groups.iter_mut().enumerate() {
-                let f = &state_.formas[i];
-                sg.textures.clear();
-                for j in 0..sg.nodes.len() {
-                    let idx = j.min(f.pixeles.len() - 1);
-                    let tex = crear_textura(&f.pixeles[idx], state_.tex_size);
-                    sg.nodes[j].set_texture(tex.clone());
-                    sg.nodes[j].set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                    sg.textures.push(tex);
-                }
-                // Las texturas se acaban de crear con los píxeles actuales.
-                sg.revision = f.revision;
-            }
-            state_.res_dirty = false;
-        }
-
-        // Pintar: se suben las imágenes de TODAS las formas cuya versión de
-        // píxeles no coincida con la que hay en la GPU. Usar la revisión de
-        // cada forma (y no solo la activa) evita que un cambio de forma en el
-        // mismo frame suba los píxeles de una a la textura de otra.
-        for (i, sg) in shape_groups.iter_mut().enumerate() {
-            let Some(f) = state_.formas.get(i) else {
-                continue;
-            };
-            if sg.revision == f.revision {
-                continue;
-            }
-            for j in 0..sg.textures.len() {
-                let idx = j.min(f.pixeles.len() - 1);
-                subir_textura(&sg.textures[j], &f.pixeles[idx], state_.tex_size);
-            }
-            sg.revision = f.revision;
-        }
-        // El autoguardado usa `dirty` como "hay cambios recientes"; se limpia
-        // aquí, igual que antes, para que su temporizador pueda avanzar.
-        state_.dirty = false;
-
-        // Highlight active shape (cyan edges) and selected face (white edges)
-        let a = state_.forma_activa;
-        for (i, sg) in shape_groups.iter_mut().enumerate() {
-            let Some(f) = state_.formas.get(i) else {
-                continue;
-            };
-            let is_active = i == a;
-            for (j, node) in sg.nodes.iter_mut().enumerate() {
-                let color = if is_active && j == f.cara_sel {
-                    na::Point3::new(1.0, 1.0, 1.0) // white = selected face
-                } else if is_active {
-                    na::Point3::new(0.0, 1.0, 1.0) // cyan = active shape
-                } else {
-                    na::Point3::new(0.0, 0.0, 0.0) // black = inactive
-                };
-                node.set_lines_color(Some(color));
-            }
-        }
-
-        drop(state_);
-
-        // Movement/rotation controls (affects all shapes as a group)
-        let v = 0.05;
-        for (k, d) in [
-            (Key::Left, [-v, 0.0, 0.0]),
-            (Key::Right, [v, 0.0, 0.0]),
-            (Key::Up, [0.0, v, 0.0]),
-            (Key::Down, [0.0, -v, 0.0]),
-            (Key::W, [0.0, 0.0, -v]),
-            (Key::S, [0.0, 0.0, v]),
-        ] {
-            if window.get_key(k) == Action::Press {
-                root.append_translation(&na::Translation3::new(d[0], d[1], d[2]));
-            }
-        }
-
-        let mut rr = [0.0; 3];
-        for (k, i, s) in [
-            (Key::Q, 1, -0.03),
-            (Key::E, 1, 0.03),
-            (Key::R, 0, -0.03),
-            (Key::T, 0, 0.03),
-            (Key::Y, 2, 0.03),
-            (Key::U, 2, -0.03),
-        ] {
-            if window.get_key(k) == Action::Press {
-                rr[i] += s;
-            }
-        }
-        if rr[0] != 0.0 || rr[1] != 0.0 || rr[2] != 0.0 {
-            root.prepend_to_local_rotation(&na::UnitQuaternion::from_euler_angles(
-                rr[0], rr[1], rr[2],
-            ));
-        }
-
-        if window.get_key(Key::Equals) == Action::Press {
-            let s = root.data().local_scale();
-            root.set_local_scale(s.x * 1.01, s.y * 1.01, s.z * 1.01);
-        }
-        if window.get_key(Key::Minus) == Action::Press {
-            let s = root.data().local_scale();
-            let n = (s.x * 0.99).max(0.1);
-            root.set_local_scale(n, n, n);
-        }
+            });
     }
 }
 
@@ -3104,7 +3155,6 @@ mod tests {
             grupo_activo: 0,
             autosave_pend: false,
             autosave_start: 0.0,
-            prev_dirty: false,
             autosave_activo: false,
             editing_paleta: None,
             show_fill_picker: false,
@@ -3121,6 +3171,12 @@ mod tests {
             dialogo: None,
             ajustes: Ajustes::default(),
             vaciar_pendiente: false,
+            gl: None,
+            visor: None,
+            error_visor: None,
+            camara: CamaraOrbital::default(),
+            raiz: RaizEscena::default(),
+            editor_visible: true,
         }
     }
 

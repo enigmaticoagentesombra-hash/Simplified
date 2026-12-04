@@ -22,7 +22,7 @@ Simplified/
     ├── simplified-core/            ← formas, grupos y materiales (datos)
     ├── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
     ├── simplified-io/              ← leer/escribir proyectos .glb
-    ├── simplified-materials/       ← shader PBR del visor (kiss3d)
+    ├── simplified-materials/       ← shaders GLSL del visor (sin ventana)
     └── simplified-render/          ← texturas, mallas, grupos y cielo del visor
 ```
 
@@ -37,13 +37,14 @@ Reglas del workspace:
 - Múltiples formas independientes en la escena, cada una con su propio nombre, posición y texturas
 - Cada forma tiene caras independientes con textura pintable
 - Resolución de textura variable (8×8, 16×16, 32×32)
-- Ventana 3D (kiss3d) con cámara orbital
-- Ventana UI (eframe/egui) con 4 pestañas: Lienzo, Forma, Avanzado, Proyecto
+- **Una sola ventana**: el visor 3D se dibuja dentro de la misma ventana de eframe/egui (OpenGL con `glow`), y el editor flota encima como panel egui anclado arriba a la derecha
+- Editor con 4 pestañas: Lienzo, Forma, Avanzado, Proyecto. Se oculta con la ✕ y se recupera con el botón "Editor"
 - Guardado/carga de proyectos en un solo archivo `.glb` (mallas + texturas embebidas + metadatos de edición en `extras`)
 - El `.glb` se abre directamente en Blender/Unity; también la app lo vuelve a cargar para seguir editando
 - Papelera con recuperación de **48 h** para formas y grupos (borrar no destruye), con confirmación opcional guardada en `ajustes.json`
 
 ## Controles 3D (afectan toda la escena)
+- Ratón sobre el visor: arrastrar con el botón izquierdo gira la cámara; con el derecho o el central se desplaza; la rueda acerca/aleja; doble clic restablece la vista
 - Flechas: mover X/Y
 - W/S: mover Z
 - Q/E: rotar Y | R/T: rotar X | Y/U: rotar Z
@@ -108,7 +109,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 ## Tooltips
 - **Actualmente desactivados/eliminados** (se reañadirán después): no hay `on_hover_text` ni configuración de `tooltip_delay`
 - Si se reañaden: usar `Response::on_hover_text` (posiciona relativo al widget; para widgets grandes usar `on_hover_text_at_pointer` para que aparezca bajo el cursor), configurar `ctx.style_mut(|s| s.interaction.tooltip_delay = 1.0)` y `show_tooltips_only_when_still = false` (el default true cancela los globos con micro-movimientos del ratón), y añadir claves `_tip` en `Texts`/`TEXTS` (es/en/fr)
-- El lienzo 3D (ventana kiss3d separada) NO puede llevar tooltips egui (es otra ventana nativa, sin hover de widgets)
+- El visor 3D ya vive dentro de la misma ventana que el editor, pero el `PaintCallback` es un rectángulo pintado con OpenGL: no es un widget egui, así que no puede llevar tooltips ni hover propios
 
 ## Visualización 3D
 - La forma activa se dibuja con bordes cian `[0,1,1]`
@@ -121,36 +122,36 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - `MaterialTipo` enum: Plastico, Metal, Mate, Espejo (campo `material` en `FormaData`; por defecto `Plastico`)
 - Selector en la pestaña Forma (selectable_labels); al cambiar se setea `shape_dirty` para reconstruir (re-asigna material)
 - Reflectividad por material en el GLB: `MaterialTipo::factor_pgr() -> (metallic, roughness)`: plástico (0.0,0.7), metal (1.0,0.4), mate (0.0,1.0), espejo (1.0,0.05) → escrito en `pbrMetallicRoughness`
-- Viewport: la función `material_pbr(tipo, transparencia)` está en el crate `simplified-materials`; crea un `Matpbr` (implementa `kiss3d::resource::Material`), una copia del render de `ObjectMaterial` pero con un fragment shader custom. Cada node recibe su material vía `node.set_material(mat.clone())` en `simplified_render::rebuild_shapes()`
+- Viewport: `simplified-materials` expone los shaders GLSL 330 (`PBR_VERTEX_SRC`, `PBR_FRAGMENT_SRC`, `CIELO_VERTEX_SRC`, `CIELO_FRAGMENT_SRC`) y `parametros(tipo, transparencia)`. `simplified-render` compila esos shaders con `glow` y pasa los parámetros como uniforms; no hay ventana ni material de kiss3d
 - El shader custom (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC` embebidos como string const) añade 3 uniforms: `u_spec` (cobertura especular), `u_shine` (brillo/exponente) y `u_mirror` (fuerza de un reflejo "falso de cielo" vía fresnel ~pow(1-ndv,3) muestreando un gradiente de cielo en `normal.y`). La textura se modula y se mezcla con ese cielo
 - Parámetros por material: plástico (0.35, 24, 0.08), metal (0.42, 90, 0.5), mate (0.04, 2, 0.0), espejo (0.35, 300, 0.85). Orden de reflectividad: mate < plástico < metal < espejo (espejo con el fresnel más fuerte y brillo más agudo)
-- El material custom reusa los `verify!`/`ignore!` de kiss3d (`#[macro_export]`) y los mismos atributos instanced (inst_tra/inst_color/inst_def_*) que `ObjectMaterial`; dibuja superficie y líneas (bordes de selección)
-- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). El shader tiene uniform `u_alpha`; si alpha<0.999 se activa blending (`enable(BLEND)` + `blend_func_separate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA,...)`) solo durante la superficie y se apaga (con `u_alpha=1`) al pintar las líneas, para que los bordes de forma/quidades se vean nítidos. `material_pbr(tipo, transparencia)` y la llamada en `rebuild_shapes` (crate `simplified-render`) pasan `forma.transparencia`; el valor en pantalla se clampa a `alpha>=0.15` para no perder la forma
+- La malla usa 3 atributos por vértice (posición, normal, UV). La superficie y los bordes de selección se dibujan con el mismo programa: `u_lineas = 0` sombrea la textura, `u_lineas = 1` pinta un color plano para las aristas
+- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). `parametros()` lo convierte en `alfa`, con mínimo 0.15 para no perder la forma. En `dibujar`, las formas con `alfa < 0.999` se ordenan de atrás hacia delante y se pintan al final con blending (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`); los bordes se pintan sin blending para que queden nítidos
 - Export GLB: si `transparencia>0` se añade `baseColorFactor:[1,1,1,1-transp]` y `alphaMode:"BLEND"` al material
 
 ## Arquitectura
 - `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano
 - `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`), vértices/derivados, pixeles por cara, cara_sel, `material`
-- `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, y `shape_dirty: bool`, `grupos: Vec<GrupoData>`
-- Grupos: `FormaData.grupo: Option<usize>`; en el grafo de escena cada grupo es un nodo (root→grupo→forma). `simplified_render::rebuild_shapes(formas, grupos, tex_size, root)` devuelve `(Vec<ShapeGroup>, Vec<SceneNode>)` (formas + nodos de grupo); recibe los datos, no `SharedState`. Por frame se actualizan los transforms de las formas y de los grupos (posición/rotación/escala) desde el estado
-- `Arc<Mutex<>>` compartido entre hilos
-- Hilo secundario: kiss3d (ventana, cámara, teclado); la escena se construye con `simplified_render::rebuild_shapes()`
-- Hilo principal: eframe (UI de pintura)
-- Las texturas 3D se voltean verticalmente al subirse a GPU (`flip_vertical_in_place`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
+- `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, `shape_dirty: bool`, `grupos: Vec<GrupoData>`
+- Grupos: `FormaData.grupo: Option<usize>`; el visor calcula `modelo = grupo * forma` para cada forma, así que los grupos no necesitan nodos propios
+- **Un solo hilo** (el de eframe). El estado va en `Arc<Mutex<SharedState>>` porque el callback de pintado de `egui_glow` necesita `Send + Sync`; el renderer va en `Arc<Mutex<Renderer>>` por el mismo motivo
+- Cada frame: `sincronizar_visor()` sube mallas/texturas/plan de dibujo y luego `egui::PaintCallback` llama a `Renderer::dibujar()` con el `glow::Context` que entrega `painter.gl()`
+- `Renderer` **no** guarda el `Arc<glow::Context>` (ese tipo no es `Send + Sync`); guarda solo los handles de OpenGL y recibe `&glow::Context` en cada llamada. `UiApp.gl` es una copia solo para pasársela a `sincronizar`/`destruir`
+- Las texturas 3D se voltean verticalmente al subirse a GPU (`voltear_vertical`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
 - Exportación GLB: `simplified_io::exportar_glb(&ProjectData, &Path)` (antes recibía `SharedState`; la app lo empaqueta con `SharedState::a_proyecto()`). Cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
 - Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
 - Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling de kiss3d (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
-- La sky dome vive en `simplified_render::agregar_cielo()`: `malla_esfera(50,32)` con normales negadas (hacia adentro) para verse iluminada desde dentro
-- `Mesh::new` de kiss3d recibe normales como `na::Vector3<f32>`; `simplified_render::mesh_desde_datos` construye el mesh (también usado por la sky dome)
+- El fondo ya no es una sky dome: es un triángulo grande sin VBO (`gl_VertexID`) con un degradado vertical suave (`CIELO_*_SRC`)
+- `GpuMalla::crear` empaqueta cada vértice como `[px,py,pz, nx,ny,nz, u,v]` (8 floats) en un VBO y guarda dos EBO: uno de triángulos y otro de líneas (sin la diagonal de los quads)
 - Texturas embebidas como PNG en el chunk BIN; las imágenes NO se voltean (convención glTF: v=0 arriba)
 - El estado editable completo (`ProjectData` con `formas`/pixeles) viaja en `extras` del GLB para poder reabrir y editar
 - Formato GLB v2: header 12B + chunk JSON (padding espacios) + chunk BIN (padding ceros); índices u32, componentes f32; el length total del header debe ser `as u32`
 - Test `roundtrip_glb` (en `simplified-io`) verifica exportar→importar y validez del header; `mallas_validas` (en `simplified-core`) verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` (en `simplified-io`) comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` (en la app) que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` (en `simplified-core`) que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
-kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (kiss3d), `simplified-render` (kiss3d + image). La app ya no depende directamente de geometry/materials/image/serde_json: solo de core, io, render, kiss3d, egui y eframe
+egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13"`, `nalgebra` (matrices del visor), `image = "0.24"`, serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (solo simplified-core), `simplified-render` (glow + nalgebra + image + core + geometry + materials). **kiss3d ya no se usa en ningún crate**
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
@@ -166,7 +167,7 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 ## Plan del ecosistema Simplified (decidido, en ejecución)
 - Un solo repositorio (monorepo) con un **workspace** de Cargo y dos aplicaciones.
 - Crates previstos: `simplified-core`, `simplified-geometry`, `simplified-render`, `simplified-materials`, `simplified-io`, `simplified-animation`; apps `simplified-modeler` (la actual) y `simplified-animator` (futura).
-- Regla: `core` y `geometry` no dependen de egui ni de kiss3d (solo datos y funciones puras) para que ambas apps los compartan.
+- Regla: `core` y `geometry` no dependen de egui ni de OpenGL (solo datos y funciones puras) para que ambas apps los compartan.
 - Animación **por huesos** (rig + skinning), exportable en glTF (`skins` + `animations`), con animaciones prefabricadas como modo fácil.
 - Lo avanzado es siempre "ignorable": oculto por defecto, pero el dato se guarda.
 - Migración incremental: primero mover (workspace), después extraer crates, sin reescribir; cada fase termina con `cargo test` en verde.
@@ -200,7 +201,7 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 ## Fase 4 completada: simplified-io y simplified-materials
 - **`crates/simplified-io`**: todo el formato `.glb`. Contiene `ProjectData` (con campos `pub`), `sanitize_filename`, `exportar_glb`, `importar_glb` y los ayudantes privados (`align4`, `push_buffer_view`, `push_accessor`, `add_png_image`, `add_material_gltf`, `normal_de_cara`, `euler_a_quaternion`, `add_primitive_gltf`). Depende de `simplified-core`, `image` y `serde_json`; no conoce la interfaz.
 - **Cambio de firma**: `exportar_glb(&ProjectData, &Path)` ya no recibe `SharedState` (el crate no debe conocer el estado de la app). La app lo empaqueta con `SharedState::a_proyecto()`, que clona formas, grupos, paleta, `fill_color`, `forma_activa` y `tex_size`.
-- **`crates/simplified-materials`**: el shader PBR (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC`), `Matpbr` (implementa `kiss3d::resource::Material`) y `material_pbr`. Depende de `kiss3d` y `simplified-core`; no conoce la interfaz ni el `.glb`.
+- **`crates/simplified-materials`**: los shaders GLSL y `parametros()`. Depende solo de `simplified-core`; no conoce la interfaz ni el `.glb`.
 - Se quedan en la app: `SharedState`, `proyectos_dir`, `listar_proyectos` (saben qué carpeta usa el modelador), `hacer_visible_todo` y `aplicar_proyecto` (reglas de la interfaz al abrir un proyecto).
 - Tests: `roundtrip_glb`, `exportar_grupos_como_jerarquia` y `quaternion_es_unidad` se mudaron a `simplified-io` (adaptados a `ProjectData`); nuevos `rechaza_archivos_que_no_son_proyectos` y `sanitiza_nombres_de_archivo`. La app conserva `proyecto_se_abre_todo_visible`.
 - Verificación desde la raíz: build OK, clippy --workspace 0 avisos, **15 tests** en verde (5 core + 4 geometry + 5 io + 1 app). `simplified-materials` no tiene tests propios porque necesita contexto OpenGL (se prueba abriendo la app).
@@ -282,8 +283,22 @@ kiss3d = "0.36", image = "0.24", egui = "0.28", eframe = "0.28", serde, serde_js
 - Ayudantes reutilizables en `main.rs`: `encabezado()` (título con barra cian), `subencabezado()` (etiqueta pequeña gris para agrupar controles), `boton_primario()` (acción principal rellena de cian) y `boton_pestana()` (pestaña/opción: rellena si está activa, gris si no). Las pestañas principales, las subpestañas, los materiales, los idiomas, el tamaño de lienzo, el autoguardado y las caras usan `boton_pestana()` para que se vean como un mismo sistema.
 - Los botones `−` y `+` de posición/rotación/parámetros son compactos (`btn_repeat()` reduce el ancho solo para textos de un carácter) y las filas de caras y de acciones del proyecto usan `horizontal_wrapped`, de modo que nada se corta si la ventana se estrecha.
 - El lienzo de pintura se centra horizontalmente en el panel; antes quedaba pegado a la izquierda.
-- Este cambio es solo del **editor egui**. El visor 3D sigue en su ventana kiss3d aparte; unificarlos en una sola ventana es una fase posterior (decisión ya tomada: integrar el render dentro de eframe/egui) y no forma parte del tema.
+- Este cambio empezó siendo solo del **editor egui**; después el visor se integró en la misma ventana (ver «Fase 5»).
 - Verificación tras el cambio visual: `cargo build`, `cargo clippy --workspace --all-targets` (0 avisos) y `cargo test --workspace` (**40 tests**) siguen pasando. Se revisó a ojo con capturas de las cuatro pestañas en X11.
+
+## Fase 5 completada: una sola ventana (visor glow + editor flotante)
+- **Decisión**: en vez de mantener dos ventanas nativas (kiss3d + eframe), el visor 3D se pinta **dentro** de la ventana de eframe. Así el editor y la escena viven en la misma ventana del sistema operativo, que era el objetivo.
+- **Renderer nuevo** (`simplified-render`): habla OpenGL directamente con `glow`. Ya no depende de `kiss3d`. Piezas principales: `Renderer` (programa PBR, programa del cielo, caché de mallas/texturas y plan de dibujo), `Escena` (préstamo de `formas`/`grupos`/`tex_size`/forma activa), `RaizEscena` (transformación global de los atajos), `CamaraOrbital` (yaw/pitch/distancia), `GpuMalla`, `GpuTextura` y `PlanForma`.
+- **Cámara orbital**: izquierdo gira, derecho/central desplaza, rueda acerca/aleja, doble clic restablece. Vista inicial `(3, 2.5, 3)` mirando al origen, igual que antes.
+- **Dibujo**: cada frame `dibujar()` limpia color y profundidad, pinta el degradado de fondo con un triángulo sin VBO y luego las formas. Las transparentes van al final, de atrás hacia delante. Los bordes de selección usan un EBO de líneas que no incluye la diagonal de los quads.
+- **Bug corregido (importante)**: `glClear` respeta la máscara de profundidad. Antes se apagaba `depth_mask` antes de limpiar, así que el buffer de profundidad no se limpiaba y, a partir del segundo fotograma, la prueba `LESS` descartaba todas las formas (el fondo sí se veía). Ahora se limpia con la máscara encendida y se apaga después, solo para el cielo.
+- **Integración con egui**: el visor es un `egui::PaintCallback` que ocupa todo el `CentralPanel`. El callback usa `info.viewport_in_pixels()` y `painter.gl()`. `egui_glow::CallbackFn` exige `Send + Sync`; por eso el `Renderer` va en `Arc<Mutex<...>>` y nunca guarda el `Arc<glow::Context>` (ese tipo no cumple `Send + Sync`).
+- **Editor flotante**: `egui::Window` con id `editor_flotante`, anclado a `RIGHT_TOP` con 8 px de margen, `default_width(420)`, altura ligada al alto de la ventana y `constrain(true)`. La ✕ lo oculta y queda un botón "Editor" arriba a la izquierda para recuperarlo. Los atajos de escena se ignoran cuando hay un campo de texto con foco.
+- **Scroll interno**: las pestañas usan `ScrollArea` con `max_height = alto_ventana - 220` para que el panel nunca crezca más que la ventana. Sin ese límite, el `ScrollArea` medía su contenido con altura infinita en el primer frame y la ventana crecía fuera de la pantalla (se veía cortada por abajo).
+- **Autoguardado**: `st.dirty` se **consume** al principio de cada `update` (se lee y se pone a `false`), en vez de que lo limpiara el viejo hilo de kiss3d. El flanco arma `autosave_pend` con su debounce de 1,5 s.
+- **Limpieza**: eliminados `usar_kiss3d`, la ventana secundaria, el hilo de render y el `Drop` con limpieza de GPU. `UiApp::on_exit` llama a `renderer.destruir(gl)` mientras el contexto sigue vivo.
+- **Verificación en X11** (pantalla 1366×768): la app abre en una sola ventana, el cielo llena el fondo, el cubo por defecto se ve con bordes cian y la cara seleccionada en blanco, la cámara gira/desplaza/acerca, las flechas mueven la escena, el editor queda anclado a la derecha, se oculta y se recupera, las cuatro pestañas se ven completas y los proyectos reales de `simplified_proyectos/` no se tocaron (solo se listaron).
+- **Tests**: `cargo test --offline --workspace` en verde (45: 9 core + 4 geometry + 12 io + 2 materials + 12 app + 6 render) y `cargo clippy --offline --workspace --all-targets` con 0 avisos.
 
 ## Ideas en espera (no implementar todavía)
 - **Polígonos personalizables por extrusión 2D**: el usuario dibuja un contorno plano (cuadrado, L, estrella, silueta) y le da grosor; el programa copia el contorno delante y detrás y une los bordes. Es la misma idea que el cuboide actual, pero con la silueta que el usuario quiera. Encaja con `shape_vertices`/`shape_faces` y con el pintado por cara; haría falta una `FormaTipo::Personalizada` (o equivalente), triangulación de caras cóncavas ("ear clipping"), UVs por cara y un editor 2D con cuadrícula. El usuario pidió dejarlo en la lista de espera por ahora; no hay fecha ni decisión de hacerlo antes o después del animador.

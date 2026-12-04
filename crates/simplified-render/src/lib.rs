@@ -1,327 +1,970 @@
-//! Dibujo de la escena de Simplified sobre kiss3d.
+//! Dibujo de la escena de Simplified sobre OpenGL (`glow`).
 //!
-//! Aquí vive todo lo que necesita hablar con la tarjeta gráfica para
-//! *representar* un proyecto: crear y subir texturas, convertir las mallas de
-//! `simplified-geometry` al formato de kiss3d, construir la jerarquía de nodos
-//! (grupos → formas) y la cúpula de cielo del fondo.
+//! Este crate ya **no usa kiss3d ni abre ventanas**: recibe un contexto de
+//! OpenGL (el de eframe/egui) y dibuja dentro del rectángulo que le diga la
+//! aplicación. Así el modelador y el futuro animador pueden tener el visor 3D
+//! dentro de su propia ventana, con los controles flotando encima.
 //!
-//! **No** contiene la interfaz, ni el bucle de la ventana, ni el teclado: eso
-//! es responsabilidad de cada aplicación. Tanto el modelador como el futuro
-//! animador pueden construir su escena con `rebuild_shapes` y dibujar sus
-//! propios controles encima.
+//! Aquí viven:
+//! - la cámara orbital (girar, desplazar y acercar),
+//! - la transformación de toda la escena (los atajos de teclado),
+//! - las mallas y texturas subidas a la GPU,
+//! - y el dibujo de superficies, bordes de selección y fondo.
 //!
-//! Depende de `kiss3d` (OpenGL), `simplified-core` (qué dibujar),
-//! `simplified-geometry` (mallas a medida) y `simplified-materials` (aspecto).
+//! La interfaz y los atajos concretos son responsabilidad de cada app. Este
+//! crate solo sabe dibujar un `Escena` y una `CamaraOrbital`.
 
-use image::RgbaImage;
-use kiss3d::context::{Context, Texture};
-use kiss3d::nalgebra as na;
-use kiss3d::resource::vertex_index::VertexIndex;
-use kiss3d::resource::{Mesh, TextureManager};
-use kiss3d::scene::SceneNode;
+use glow::HasContext;
+use nalgebra::{
+    Matrix3, Matrix4, Perspective3, Point3, Translation3, UnitQuaternion, Vector3, Vector4,
+};
 use simplified_core::{FormaData, FormaTipo, GrupoData, mallas_forma};
-use simplified_geometry::{MallaDatos, malla_esfera};
-use simplified_materials::material_pbr;
-use std::cell::RefCell;
-use std::rc::Rc;
+use simplified_geometry::MallaDatos;
+use simplified_materials::{
+    CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, PBR_FRAGMENT_SRC, PBR_VERTEX_SRC, ParametrosMaterial,
+    parametros,
+};
+use std::collections::HashSet;
 
-pub struct ShapeGroup {
-    pub group: SceneNode,
-    pub nodes: Vec<SceneNode>,
-    pub textures: Vec<Rc<Texture>>,
-    /// Versión de los píxeles que hay ahora mismo en estas texturas de la GPU.
-    /// Se compara con `FormaData::revision` para saber si hay que subirlos.
-    pub revision: u64,
+/// Lo que hay que dibujar en un momento dado. Son préstamos, no copias: el
+/// renderer lee directamente el estado de la aplicación.
+#[derive(Clone, Copy)]
+pub struct Escena<'a> {
+    pub formas: &'a [FormaData],
+    pub grupos: &'a [GrupoData],
+    pub tex_size: usize,
+    pub activa: usize,
 }
 
-/// Nombre único para cada textura que se registra en kiss3d.
-fn tex_id() -> String {
-    static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    format!("t_{}", C.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+/// Cámara que gira alrededor de un punto fijo.
+#[derive(Clone, Copy, Debug)]
+pub struct CamaraOrbital {
+    pub objetivo: Point3<f32>,
+    /// Ángulo horizontal en radianes.
+    pub yaw: f32,
+    /// Ángulo vertical en radianes (positivo = cámara más alta).
+    pub pitch: f32,
+    pub distancia: f32,
 }
 
-/// Crea una textura en la GPU a partir de los píxeles RGBA de una cara.
-///
-/// kiss3d espera la imagen con el eje Y al revés que nuestras texturas, por
-/// eso se voltea en vertical. El filtrado es `NEAREST` para que el pixel art
-/// se vea nítido y no borroso.
-pub fn crear_textura(pixeles: &[u8], tex_size: usize) -> Rc<Texture> {
-    let mut img = RgbaImage::from_raw(tex_size as u32, tex_size as u32, pixeles.to_vec()).unwrap();
-    image::imageops::flip_vertical_in_place(&mut img);
-    let dyn_img = image::DynamicImage::ImageRgba8(img);
-    let tex = TextureManager::get_global_manager(|tm| tm.add_image(dyn_img.clone(), &tex_id()));
-    let ctxt = Context::get();
-    ctxt.bind_texture(Context::TEXTURE_2D, Some(&tex));
-    ctxt.tex_parameteri(
-        Context::TEXTURE_2D,
-        Context::TEXTURE_MAG_FILTER,
-        Context::NEAREST as i32,
-    );
-    ctxt.tex_parameteri(
-        Context::TEXTURE_2D,
-        Context::TEXTURE_MIN_FILTER,
-        Context::NEAREST as i32,
-    );
-    tex
-}
-
-/// Actualiza una textura ya creada (mismo tamaño) con píxeles nuevos.
-///
-/// Se usa al pintar: solo se sube la imagen de la forma que se está editando.
-pub fn subir_textura(tex: &Texture, pixeles: &[u8], tex_size: usize) {
-    let mut img = RgbaImage::from_raw(tex_size as u32, tex_size as u32, pixeles.to_vec()).unwrap();
-    image::imageops::flip_vertical_in_place(&mut img);
-    let ctxt = Context::get();
-    ctxt.bind_texture(Context::TEXTURE_2D, Some(tex));
-    ctxt.tex_sub_image2d(
-        Context::TEXTURE_2D,
-        0,
-        0,
-        0,
-        tex_size as i32,
-        tex_size as i32,
-        Context::RGBA,
-        Some(img.as_raw()),
-    );
-}
-
-/// Convierte una `MallaDatos` (posiciones, normales, UVs e índices) en una
-/// malla de kiss3d lista para añadir a la escena.
-pub fn mesh_desde_datos(m: &MallaDatos) -> Rc<RefCell<Mesh>> {
-    let vertices: Vec<na::Point3<f32>> = m
-        .pos
-        .iter()
-        .map(|p| na::Point3::new(p[0], p[1], p[2]))
-        .collect();
-    let normals: Vec<na::Vector3<f32>> = m
-        .normals
-        .iter()
-        .map(|n| na::Vector3::new(n[0], n[1], n[2]))
-        .collect();
-    let uvs: Vec<na::Point2<f32>> = m.uvs.iter().map(|u| na::Point2::new(u[0], u[1])).collect();
-    let indices: Vec<na::Point3<VertexIndex>> = m
-        .indices
-        .chunks_exact(3)
-        .map(|t| {
-            na::Point3::new(
-                t[0] as VertexIndex,
-                t[1] as VertexIndex,
-                t[2] as VertexIndex,
-            )
-        })
-        .collect();
-    let mesh = Mesh::new(vertices, indices, Some(normals), Some(uvs), false);
-    Rc::new(RefCell::new(mesh))
-}
-
-/// Construye la malla de una sola cara plana (triángulo o cuádruple) a partir
-/// de los vértices de la forma y los índices de esa cara.
-///
-/// Cubo, cuboide y pirámide se dibujan así: una malla por cara para poder dar
-/// a cada una su propia textura pintada.
-pub fn crear_mesh_cara(verts: &[[f32; 3]], face: &[usize]) -> Rc<RefCell<Mesh>> {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut uvs = Vec::new();
-    match face.len() {
-        3 => {
-            for &idx in face {
-                let v = verts[idx];
-                vertices.push(na::Point3::new(v[0], v[1], v[2]));
-            }
-            uvs.push(na::Point2::new(0.0, 0.0));
-            uvs.push(na::Point2::new(1.0, 0.0));
-            uvs.push(na::Point2::new(0.5, 1.0));
-            indices.push(na::Point3::new(0u32 as VertexIndex, 1, 2));
+impl Default for CamaraOrbital {
+    fn default() -> Self {
+        // Misma vista inicial que tenía kiss3d: (3, 2.5, 3) mirando al origen.
+        Self {
+            objetivo: Point3::origin(),
+            yaw: std::f32::consts::FRAC_PI_4,
+            pitch: 0.53,
+            distancia: 4.92,
         }
-        4 => {
-            for &idx in face {
-                let v = verts[idx];
-                vertices.push(na::Point3::new(v[0], v[1], v[2]));
-            }
-            uvs.push(na::Point2::new(0.0, 0.0));
-            uvs.push(na::Point2::new(1.0, 0.0));
-            uvs.push(na::Point2::new(1.0, 1.0));
-            uvs.push(na::Point2::new(0.0, 1.0));
-            indices.push(na::Point3::new(0u32 as VertexIndex, 1, 2));
-            indices.push(na::Point3::new(0u32 as VertexIndex, 2, 3));
-        }
-        _ => {}
     }
-    let mesh = Mesh::new(vertices, indices, None, Some(uvs), false);
-    Rc::new(RefCell::new(mesh))
 }
 
-/// Reconstruye toda la escena: primero los nodos de grupo, después una forma
-/// por cada `FormaData` (colgando de su grupo si lo tiene), con su material y
-/// sus texturas.
-///
-/// Devuelve los nodos creados para que la app pueda moverlos, ocultarlos o
-/// volver a pintarlos sin reconstruir todo.
-pub fn rebuild_shapes(
-    formas: &[FormaData],
-    grupos: &[GrupoData],
-    tex_size: usize,
-    root: &mut SceneNode,
-) -> (Vec<ShapeGroup>, Vec<SceneNode>) {
-    let mut grupo_nodes = Vec::new();
-    for g in grupos {
-        let mut n = root.add_group();
-        n.set_local_translation(na::Translation3::new(
-            g.posicion[0],
-            g.posicion[1],
-            g.posicion[2],
-        ));
-        n.set_local_rotation(na::UnitQuaternion::from_euler_angles(
-            g.rotacion[0],
-            g.rotacion[1],
-            g.rotacion[2],
-        ));
-        n.set_local_scale(g.escala[0], g.escala[1], g.escala[2]);
-        grupo_nodes.push(n);
+impl CamaraOrbital {
+    /// Posición de la cámara en el espacio.
+    pub fn ojo(&self) -> Point3<f32> {
+        let cos_pitch = self.pitch.cos();
+        Point3::new(
+            self.objetivo.x + self.distancia * cos_pitch * self.yaw.sin(),
+            self.objetivo.y + self.distancia * self.pitch.sin(),
+            self.objetivo.z + self.distancia * cos_pitch * self.yaw.cos(),
+        )
     }
 
-    let mut groups = Vec::new();
-    for forma in formas {
-        let mat = material_pbr(forma.material, forma.transparencia)
-            .expect("no se pudo crear material PBR");
-        let parent = match forma.grupo {
-            Some(gf) if gf < grupo_nodes.len() => &mut grupo_nodes[gf],
-            _ => root,
+    /// Gira la cámara con el desplazamiento del ratón (en puntos de pantalla).
+    pub fn girar(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.005;
+        self.pitch = (self.pitch + dy * 0.005).clamp(
+            -std::f32::consts::FRAC_PI_2 + 0.02,
+            std::f32::consts::FRAC_PI_2 - 0.02,
+        );
+    }
+
+    /// Desplaza el punto de mira en el plano de la pantalla.
+    pub fn desplazar(&mut self, dx: f32, dy: f32) {
+        let adelante = (self.objetivo - self.ojo()).normalize();
+        let derecha = adelante.cross(&Vector3::y()).normalize();
+        let arriba = derecha.cross(&adelante).normalize();
+        let paso = self.distancia * 0.0015;
+        self.objetivo += derecha * (-dx * paso) + arriba * (dy * paso);
+    }
+
+    /// Acerca o aleja. `delta` positivo (rueda hacia arriba) acerca.
+    pub fn acercar(&mut self, delta: f32) {
+        self.distancia = (self.distancia * (-delta * 0.0025).exp()).clamp(0.15, 200.0);
+    }
+
+    /// Matriz de vista (mira desde `ojo` al `objetivo`).
+    pub fn vista(&self) -> Matrix4<f32> {
+        Matrix4::look_at_rh(&self.ojo(), &self.objetivo, &Vector3::y())
+    }
+
+    /// Matriz de proyección en perspectiva para un aspecto dado.
+    pub fn proyeccion(&self, aspecto: f32) -> Matrix4<f32> {
+        Perspective3::new(
+            aspecto.max(0.01),
+            std::f32::consts::FRAC_PI_4,
+            0.001,
+            4096.0,
+        )
+        .to_homogeneous()
+    }
+}
+
+/// Transformación que se aplica a **toda** la escena con los atajos de teclado
+/// (flechas, W/S, Q/E, R/T, Y/U y +/−). Es independiente de la cámara.
+#[derive(Clone, Copy, Debug)]
+pub struct RaizEscena {
+    pub traslacion: Vector3<f32>,
+    pub rotacion: UnitQuaternion<f32>,
+    pub escala: f32,
+}
+
+impl Default for RaizEscena {
+    fn default() -> Self {
+        Self {
+            traslacion: Vector3::zeros(),
+            rotacion: UnitQuaternion::identity(),
+            escala: 1.0,
+        }
+    }
+}
+
+impl RaizEscena {
+    pub fn mover(&mut self, delta: Vector3<f32>) {
+        self.traslacion += delta;
+    }
+
+    /// Igual que [`Self::mover`] pero con tres números, para no obligar a la
+    /// aplicación a depender de nalgebra solo por los atajos de teclado.
+    pub fn mover_ejes(&mut self, x: f32, y: f32, z: f32) {
+        self.traslacion += Vector3::new(x, y, z);
+    }
+
+    /// Rota la escena antes de la rotación que ya tuviera (`q * actual`), igual
+    /// que hacía `prepend_to_local_rotation` en kiss3d.
+    pub fn rotar(&mut self, rx: f32, ry: f32, rz: f32) {
+        if rx != 0.0 || ry != 0.0 || rz != 0.0 {
+            self.rotacion = UnitQuaternion::from_euler_angles(rx, ry, rz) * self.rotacion;
+        }
+    }
+
+    pub fn escalar(&mut self, factor: f32) {
+        self.escala = (self.escala * factor).clamp(0.1, 10.0);
+    }
+
+    pub fn matriz(&self) -> Matrix4<f32> {
+        let traslacion = Translation3::from(self.traslacion).to_homogeneous();
+        let rotacion = self.rotacion.to_homogeneous();
+        let escala =
+            Matrix4::from_diagonal(&Vector4::new(self.escala, self.escala, self.escala, 1.0));
+        traslacion * rotacion * escala
+    }
+}
+
+/// Datos de una malla listos para subir a la GPU.
+struct MallaCruda {
+    /// Posición (3) + normal (3) + UV (2), intercalados.
+    vertices: Vec<f32>,
+    indices: Vec<u32>,
+    lineas: Vec<u32>,
+}
+
+impl MallaCruda {
+    /// Una cara plana de cubo/cuboide/pirámide. Las UV y la triangulación son
+    /// las mismas que usaba el visor anterior.
+    fn desde_cara(verts: &[[f32; 3]], cara: &[usize]) -> Option<Self> {
+        let (uvs, indices, lineas) = match cara.len() {
+            3 => (
+                vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                vec![0, 1, 2],
+                vec![0, 1, 1, 2, 2, 0],
+            ),
+            4 => (
+                vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                vec![0, 1, 2, 0, 2, 3],
+                // Solo el borde de la cara: sin la diagonal de los dos
+                // triángulos, que en kiss3d sí se veía.
+                vec![0, 1, 1, 2, 2, 3, 3, 0],
+            ),
+            _ => return None,
         };
-        let mut group = parent.add_group();
-        group.set_local_translation(na::Translation3::new(
-            forma.posicion[0],
-            forma.posicion[1],
-            forma.posicion[2],
-        ));
-        group.set_local_rotation(na::UnitQuaternion::from_euler_angles(
-            forma.rotacion[0],
-            forma.rotacion[1],
-            forma.rotacion[2],
-        ));
-        let mut nodes = Vec::new();
-        let mut textures = Vec::new();
-        match forma.tipo {
-            FormaTipo::Cubo | FormaTipo::Cuboide | FormaTipo::PirCuadrada => {
-                for (_i, face) in forma.shape_faces.iter().enumerate() {
-                    let mesh = crear_mesh_cara(&forma.shape_vertices, face);
-                    let mut node = group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
-                    let tex = crear_textura(&forma.pixeles[_i], tex_size);
-                    node.set_texture(tex.clone());
-                    node.set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                    node.set_material(mat.clone());
-                    nodes.push(node);
-                    textures.push(tex);
-                }
-            }
-            _ => {
-                if let Some(mallas) = mallas_forma(forma) {
-                    for (i, malla) in mallas.iter().enumerate() {
-                        let mesh = mesh_desde_datos(malla);
-                        let mut node = group.add_mesh(mesh, na::Vector3::new(1.0, 1.0, 1.0));
-                        if forma.tipo == FormaTipo::Plano {
-                            node.enable_backface_culling(false);
-                        }
-                        let tex =
-                            crear_textura(&forma.pixeles[i.min(forma.pixeles.len() - 1)], tex_size);
-                        node.set_texture(tex.clone());
-                        node.set_lines_color(Some(na::Point3::new(0.0, 0.0, 0.0)));
-                        node.set_material(mat.clone());
-                        nodes.push(node);
-                        textures.push(tex);
-                    }
-                }
-            }
-        }
-        groups.push(ShapeGroup {
-            group,
-            nodes,
-            textures,
-            revision: forma.revision,
-        });
-    }
-    (groups, grupo_nodes)
-}
 
-/// Añade al fondo una esfera grande con un degradado de cielo.
-///
-/// Se dibuja desde dentro (normales invertidas y sin descarte de caras), así
-/// que no tapa la escena.
-pub fn agregar_cielo(root: &mut SceneNode) {
-    let mut sky_group = root.add_group();
-    let sky_tex_size = 64usize;
-    let mut grad = vec![0u8; sky_tex_size * sky_tex_size * 4];
-    for y in 0..sky_tex_size {
-        let t = y as f32 / (sky_tex_size - 1) as f32;
-        let (r, g, b) = if t < 0.5 {
-            let u = t * 2.0;
-            (30.0 + 130.0 * u, 80.0 + 130.0 * u, 180.0 + 75.0 * u)
+        let posiciones: Vec<Vector3<f32>> = cara.iter().map(|&i| Vector3::from(verts[i])).collect();
+        let normal = if posiciones.len() >= 3 {
+            let n = (posiciones[1] - posiciones[0])
+                .cross(&(posiciones[2] - posiciones[0]))
+                .normalize();
+            if n.iter().all(|v| v.is_finite()) {
+                n
+            } else {
+                Vector3::y()
+            }
         } else {
-            let u = (t - 0.5) * 2.0;
-            (
-                160.0 * (1.0 - u) + 80.0 * u,
-                210.0 * (1.0 - u) + 140.0 * u,
-                255.0 * (1.0 - u) + 180.0 * u,
-            )
+            Vector3::y()
         };
-        let (r, g, b) = (r as u8, g as u8, b as u8);
-        for x in 0..sky_tex_size {
-            let i = (y * sky_tex_size + x) * 4;
-            grad[i] = r;
-            grad[i + 1] = g;
-            grad[i + 2] = b;
-            grad[i + 3] = 255;
+
+        let mut vertices = Vec::with_capacity(posiciones.len() * 8);
+        for (i, p) in posiciones.iter().enumerate() {
+            vertices.extend_from_slice(&[p.x, p.y, p.z]);
+            vertices.extend_from_slice(&[normal.x, normal.y, normal.z]);
+            vertices.extend_from_slice(&uvs[i]);
+        }
+
+        Some(Self {
+            vertices,
+            indices,
+            lineas,
+        })
+    }
+
+    /// Una malla procedural (esfera, cilindro, cono, cápsula o plano).
+    fn desde_datos(malla: &MallaDatos) -> Self {
+        let mut vertices = Vec::with_capacity(malla.pos.len() * 8);
+        for i in 0..malla.pos.len() {
+            let p = malla.pos[i];
+            let n = malla.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let uv = malla.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            vertices.extend_from_slice(&p);
+            vertices.extend_from_slice(&n);
+            vertices.extend_from_slice(&uv);
+        }
+        Self {
+            vertices,
+            indices: malla.indices.clone(),
+            lineas: lineas_de_triangulos(&malla.indices),
         }
     }
-    let mut sky_datos = malla_esfera(50.0, 32);
-    for n in sky_datos.normals.iter_mut() {
-        n[0] = -n[0];
-        n[1] = -n[1];
-        n[2] = -n[2];
+}
+
+/// Convierte los triángulos en pares de líneas sin repetir aristas.
+fn lineas_de_triangulos(indices: &[u32]) -> Vec<u32> {
+    let mut vistas = HashSet::new();
+    let mut lineas = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let clave = (a.min(b), a.max(b));
+            if vistas.insert(clave) {
+                lineas.push(a);
+                lineas.push(b);
+            }
+        }
     }
-    let sky_mesh = mesh_desde_datos(&sky_datos);
-    let mut sky_node = sky_group.add_mesh(sky_mesh, na::Vector3::new(1.0, 1.0, 1.0));
-    let sky_tex = crear_textura(&grad, sky_tex_size);
-    sky_node.set_texture(sky_tex);
-    sky_node.enable_backface_culling(false);
+    lineas
+}
+
+/// Voltea las filas de una imagen RGBA. Nuestros píxeles empiezan por arriba;
+/// OpenGL considera que la primera fila es la de abajo.
+fn voltear_vertical(pixeles: &[u8], lado: usize) -> Vec<u8> {
+    let fila = lado * 4;
+    let mut salida = vec![0; pixeles.len()];
+    for y in 0..lado {
+        let origen = (lado - 1 - y) * fila;
+        let destino = y * fila;
+        salida[destino..destino + fila].copy_from_slice(&pixeles[origen..origen + fila]);
+    }
+    salida
+}
+
+struct Programa {
+    id: glow::Program,
+    u_mvp: Option<glow::UniformLocation>,
+    u_model: Option<glow::UniformLocation>,
+    u_normal_mat: Option<glow::UniformLocation>,
+    u_tex: Option<glow::UniformLocation>,
+    u_camara: Option<glow::UniformLocation>,
+    u_color: Option<glow::UniformLocation>,
+    u_spec: Option<glow::UniformLocation>,
+    u_shine: Option<glow::UniformLocation>,
+    u_mirror: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    u_lineas: Option<glow::UniformLocation>,
+}
+
+impl Programa {
+    fn crear(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let id = gl.create_program()?;
+            let vertex = compilar_shader(gl, glow::VERTEX_SHADER, PBR_VERTEX_SRC)?;
+            let fragment = compilar_shader(gl, glow::FRAGMENT_SHADER, PBR_FRAGMENT_SRC)?;
+            gl.attach_shader(id, vertex);
+            gl.attach_shader(id, fragment);
+            gl.link_program(id);
+            if !gl.get_program_link_status(id) {
+                return Err(format!(
+                    "No se pudo enlazar el shader: {}",
+                    gl.get_program_info_log(id)
+                ));
+            }
+            gl.detach_shader(id, vertex);
+            gl.detach_shader(id, fragment);
+            gl.delete_shader(vertex);
+            gl.delete_shader(fragment);
+
+            Ok(Self {
+                id,
+                u_mvp: gl.get_uniform_location(id, "u_mvp"),
+                u_model: gl.get_uniform_location(id, "u_model"),
+                u_normal_mat: gl.get_uniform_location(id, "u_normal_mat"),
+                u_tex: gl.get_uniform_location(id, "u_tex"),
+                u_camara: gl.get_uniform_location(id, "u_camara"),
+                u_color: gl.get_uniform_location(id, "u_color"),
+                u_spec: gl.get_uniform_location(id, "u_spec"),
+                u_shine: gl.get_uniform_location(id, "u_shine"),
+                u_mirror: gl.get_uniform_location(id, "u_mirror"),
+                u_alpha: gl.get_uniform_location(id, "u_alpha"),
+                u_lineas: gl.get_uniform_location(id, "u_lineas"),
+            })
+        }
+    }
+}
+
+fn compilar_shader(gl: &glow::Context, tipo: u32, fuente: &str) -> Result<glow::Shader, String> {
+    unsafe {
+        let shader = gl.create_shader(tipo)?;
+        gl.shader_source(shader, fuente);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            return Err(gl.get_shader_info_log(shader));
+        }
+        Ok(shader)
+    }
+}
+
+struct ProgramaCielo {
+    id: glow::Program,
+}
+
+impl ProgramaCielo {
+    fn crear(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let id = gl.create_program()?;
+            let vertex = compilar_shader(gl, glow::VERTEX_SHADER, CIELO_VERTEX_SRC)?;
+            let fragment = compilar_shader(gl, glow::FRAGMENT_SHADER, CIELO_FRAGMENT_SRC)?;
+            gl.attach_shader(id, vertex);
+            gl.attach_shader(id, fragment);
+            gl.link_program(id);
+            if !gl.get_program_link_status(id) {
+                return Err(format!(
+                    "No se pudo enlazar el fondo: {}",
+                    gl.get_program_info_log(id)
+                ));
+            }
+            gl.detach_shader(id, vertex);
+            gl.detach_shader(id, fragment);
+            gl.delete_shader(vertex);
+            gl.delete_shader(fragment);
+            Ok(Self { id })
+        }
+    }
+}
+
+struct GpuMalla {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    ebo_lineas: glow::Buffer,
+    num_indices: i32,
+    num_lineas: i32,
+}
+
+impl GpuMalla {
+    fn crear(gl: &glow::Context, malla: &MallaCruda) -> Result<Self, String> {
+        unsafe {
+            let vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(vao));
+
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&malla.vertices),
+                glow::STATIC_DRAW,
+            );
+            let paso = (8 * std::mem::size_of::<f32>()) as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, paso, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, paso, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, paso, 24);
+
+            let ebo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&malla.indices),
+                glow::STATIC_DRAW,
+            );
+
+            let ebo_lineas = gl.create_buffer()?;
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo_lineas));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&malla.lineas),
+                glow::STATIC_DRAW,
+            );
+
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+
+            Ok(Self {
+                vao,
+                vbo,
+                ebo,
+                ebo_lineas,
+                num_indices: malla.indices.len() as i32,
+                num_lineas: malla.lineas.len() as i32,
+            })
+        }
+    }
+
+    fn destruir(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.vbo);
+            gl.delete_buffer(self.ebo);
+            gl.delete_buffer(self.ebo_lineas);
+        }
+    }
+}
+
+struct GpuTextura {
+    id: glow::Texture,
+    lado: i32,
+}
+
+impl GpuTextura {
+    fn crear(gl: &glow::Context, pixeles: &[u8], lado: usize) -> Result<Self, String> {
+        unsafe {
+            let id = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(id));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let datos = voltear_vertical(pixeles, lado);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                lado as i32,
+                lado as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(&datos),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok(Self {
+                id,
+                lado: lado as i32,
+            })
+        }
+    }
+
+    fn actualizar(&self, gl: &glow::Context, pixeles: &[u8], lado: usize) {
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.id));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let datos = voltear_vertical(pixeles, lado);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.lado,
+                self.lado,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&datos),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
+    fn destruir(&self, gl: &glow::Context) {
+        unsafe { gl.delete_texture(self.id) }
+    }
+}
+
+struct GpuForma {
+    mallas: Vec<GpuMalla>,
+    texturas: Vec<GpuTextura>,
+    revision: u64,
+    descartar_caras: bool,
+}
+
+impl GpuForma {
+    fn destruir(&self, gl: &glow::Context) {
+        for malla in &self.mallas {
+            malla.destruir(gl);
+        }
+        for textura in &self.texturas {
+            textura.destruir(gl);
+        }
+    }
+}
+
+/// Datos de una forma que el dibujo necesita y que no viven en la GPU.
+///
+/// Se calculan al sincronizar, para que el callback de pintado (que corre más
+/// tarde y no puede tomar prestado el estado de la aplicación) solo tenga que
+/// leer este plan.
+struct PlanForma {
+    /// Grupo × forma, sin la transformación de toda la escena.
+    modelo: Matrix4<f32>,
+    /// Centro en el espacio, para ordenar las formas transparentes.
+    centro: Point3<f32>,
+    params: ParametrosMaterial,
+    oculta: bool,
+    transparente: bool,
+    activa: bool,
+    cara_sel: usize,
+}
+
+/// Renderer de la escena. Se crea una sola vez con el contexto de eframe y se
+/// reutiliza cada frame.
+pub struct Renderer {
+    programa: Programa,
+    cielo: ProgramaCielo,
+    vao_cielo: glow::VertexArray,
+    formas: Vec<GpuForma>,
+    plan: Vec<PlanForma>,
+    tex_size: usize,
+}
+
+impl Renderer {
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        let programa = Programa::crear(gl)?;
+        let cielo = ProgramaCielo::crear(gl)?;
+        let vao_cielo = unsafe { gl.create_vertex_array()? };
+        Ok(Self {
+            programa,
+            cielo,
+            vao_cielo,
+            formas: Vec::new(),
+            plan: Vec::new(),
+            tex_size: 0,
+        })
+    }
+
+    /// Reconstruye mallas y texturas si hace falta y actualiza el plan de
+    /// dibujo. `reconstruir` lo pone la app cuando cambió la geometría
+    /// (`shape_dirty`); además se reconstruye solo si cambió el número de
+    /// formas o la resolución de textura.
+    pub fn sincronizar(
+        &mut self,
+        gl: &glow::Context,
+        escena: Escena<'_>,
+        reconstruir: bool,
+    ) -> Result<(), String> {
+        let hace_falta = reconstruir
+            || self.tex_size != escena.tex_size
+            || self.formas.len() != escena.formas.len();
+        if hace_falta {
+            self.reconstruir(gl, escena)?;
+        } else {
+            for (i, forma) in escena.formas.iter().enumerate() {
+                let gpu = &mut self.formas[i];
+                if gpu.revision == forma.revision || forma.pixeles.is_empty() {
+                    continue;
+                }
+                for (j, textura) in gpu.texturas.iter().enumerate() {
+                    let idx = j.min(forma.pixeles.len() - 1);
+                    textura.actualizar(gl, &forma.pixeles[idx], escena.tex_size);
+                }
+                gpu.revision = forma.revision;
+            }
+        }
+        self.actualizar_plan(escena);
+        Ok(())
+    }
+
+    /// Recalcula transformaciones, materiales y orden de dibujo sin tocar la GPU.
+    fn actualizar_plan(&mut self, escena: Escena<'_>) {
+        self.plan.clear();
+        self.plan.reserve(escena.formas.len());
+        for (i, forma) in escena.formas.iter().enumerate() {
+            let matriz_forma = matriz_de_transformacion(forma.posicion, forma.rotacion, [1.0; 3]);
+            let matriz_grupo = forma
+                .grupo
+                .and_then(|g| escena.grupos.get(g))
+                .map(|g| matriz_de_transformacion(g.posicion, g.rotacion, g.escala))
+                .unwrap_or_else(Matrix4::identity);
+            let modelo = matriz_grupo * matriz_forma;
+            let params = parametros(forma.material, forma.transparencia);
+            self.plan.push(PlanForma {
+                modelo,
+                centro: modelo.transform_point(&Point3::origin()),
+                params,
+                oculta: forma.oculta,
+                transparente: params.alfa < 0.999,
+                activa: i == escena.activa,
+                cara_sel: forma.cara_sel,
+            });
+        }
+    }
+
+    fn reconstruir(&mut self, gl: &glow::Context, escena: Escena<'_>) -> Result<(), String> {
+        self.limpiar_formas(gl);
+        self.tex_size = escena.tex_size;
+
+        for forma in escena.formas {
+            if forma.pixeles.is_empty() {
+                self.formas.push(GpuForma {
+                    mallas: Vec::new(),
+                    texturas: Vec::new(),
+                    revision: forma.revision,
+                    descartar_caras: false,
+                });
+                continue;
+            }
+
+            let crudas: Vec<MallaCruda> = match forma.tipo {
+                FormaTipo::Cubo | FormaTipo::Cuboide | FormaTipo::PirCuadrada => forma
+                    .shape_faces
+                    .iter()
+                    .filter_map(|cara| MallaCruda::desde_cara(&forma.shape_vertices, cara))
+                    .collect(),
+                _ => mallas_forma(forma)
+                    .map(|mallas| mallas.iter().map(MallaCruda::desde_datos).collect())
+                    .unwrap_or_default(),
+            };
+
+            let mut mallas = Vec::with_capacity(crudas.len());
+            for cruda in &crudas {
+                mallas.push(GpuMalla::crear(gl, cruda)?);
+            }
+
+            let mut texturas = Vec::with_capacity(mallas.len());
+            for j in 0..mallas.len() {
+                let idx = j.min(forma.pixeles.len() - 1);
+                texturas.push(GpuTextura::crear(gl, &forma.pixeles[idx], escena.tex_size)?);
+            }
+
+            self.formas.push(GpuForma {
+                mallas,
+                texturas,
+                revision: forma.revision,
+                descartar_caras: forma.tipo == FormaTipo::Plano,
+            });
+        }
+        Ok(())
+    }
+
+    fn limpiar_formas(&mut self, gl: &glow::Context) {
+        for forma in self.formas.drain(..) {
+            forma.destruir(gl);
+        }
+    }
+
+    /// Libera los recursos de la GPU. eframe llama a esto al cerrar la app,
+    /// cuando todavía existe el contexto OpenGL.
+    pub fn destruir(&mut self, gl: &glow::Context) {
+        self.limpiar_formas(gl);
+        unsafe {
+            gl.delete_vertex_array(self.vao_cielo);
+            gl.delete_program(self.programa.id);
+            gl.delete_program(self.cielo.id);
+        }
+    }
+
+    /// Dibuja la escena en el viewport actual. El rectángulo y el `glViewport`
+    /// ya los preparó egui antes de llamar al callback.
+    pub fn dibujar(
+        &self,
+        gl: &glow::Context,
+        ancho_px: i32,
+        alto_px: i32,
+        camara: &CamaraOrbital,
+        raiz: &RaizEscena,
+    ) {
+        let aspecto = ancho_px as f32 / alto_px.max(1) as f32;
+        let vista = camara.vista();
+        let proyeccion = camara.proyeccion(aspecto);
+        let ojo = camara.ojo();
+        let raiz_matriz = raiz.matriz();
+
+        unsafe {
+            // Fondo: limpia el viewport y pinta el degradado.
+            //
+            // La máscara de profundidad afecta a `glClear`: si está apagada,
+            // el buffer de profundidad no se limpia y, a partir del segundo
+            // fotograma, la prueba LESS descarta todas las formas. Por eso se
+            // limpia con la máscara encendida y solo después se apaga para
+            // pintar el cielo.
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.clear_color(0.91, 0.94, 0.98, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            gl.depth_mask(false);
+
+            gl.use_program(Some(self.cielo.id));
+            gl.bind_vertex_array(Some(self.vao_cielo));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Preparar el dibujo de formas.
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LESS);
+            gl.enable(glow::CULL_FACE);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
+            gl.use_program(Some(self.programa.id));
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_i32(self.programa.u_tex.as_ref(), 0);
+            gl.uniform_3_f32_slice(self.programa.u_camara.as_ref(), &[ojo.x, ojo.y, ojo.z]);
+        }
+
+        // Las formas transparentes se dibujan al final, de atrás hacia delante.
+        let mut orden: Vec<usize> = (0..self.plan.len()).collect();
+        orden.sort_by(|&a, &b| {
+            let da = (self.plan[a].centro - ojo).norm_squared();
+            let db = (self.plan[b].centro - ojo).norm_squared();
+            db.total_cmp(&da)
+        });
+
+        for &i in &orden {
+            if self.plan[i].oculta || !self.plan[i].transparente {
+                continue;
+            }
+            self.dibujar_forma(gl, i, &vista, &proyeccion, &raiz_matriz);
+        }
+        for &i in &orden {
+            if self.plan[i].oculta || self.plan[i].transparente {
+                continue;
+            }
+            self.dibujar_forma(gl, i, &vista, &proyeccion, &raiz_matriz);
+        }
+
+        unsafe {
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.depth_mask(true);
+        }
+    }
+
+    fn dibujar_forma(
+        &self,
+        gl: &glow::Context,
+        indice: usize,
+        vista: &Matrix4<f32>,
+        proyeccion: &Matrix4<f32>,
+        raiz: &Matrix4<f32>,
+    ) {
+        let gpu = match self.formas.get(indice) {
+            Some(g) => g,
+            None => return,
+        };
+        let plan = match self.plan.get(indice) {
+            Some(p) => p,
+            None => return,
+        };
+        if gpu.mallas.is_empty() {
+            return;
+        }
+
+        let modelo = raiz * plan.modelo;
+        let mvp = proyeccion * vista * modelo;
+        let normal = normal_de(&modelo);
+        let params = plan.params;
+        let activa = plan.activa;
+        let color_borde = if activa {
+            [0.0, 0.85, 0.90]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let color_cara = [1.0, 1.0, 1.0];
+
+        unsafe {
+            gl.use_program(Some(self.programa.id));
+            gl.bind_vertex_array(Some(gpu.mallas[0].vao));
+            gl.uniform_matrix_4_f32_slice(self.programa.u_mvp.as_ref(), false, mvp.as_slice());
+            gl.uniform_matrix_4_f32_slice(self.programa.u_model.as_ref(), false, modelo.as_slice());
+            gl.uniform_matrix_3_f32_slice(
+                self.programa.u_normal_mat.as_ref(),
+                false,
+                normal.as_slice(),
+            );
+            gl.uniform_1_f32(self.programa.u_spec.as_ref(), params.especular);
+            gl.uniform_1_f32(self.programa.u_shine.as_ref(), params.brillo);
+            gl.uniform_1_f32(self.programa.u_mirror.as_ref(), params.espejo);
+            gl.uniform_1_f32(self.programa.u_alpha.as_ref(), params.alfa);
+
+            if plan.transparente {
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(
+                    glow::SRC_ALPHA,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                );
+            } else {
+                gl.disable(glow::BLEND);
+            }
+
+            for (j, malla) in gpu.mallas.iter().enumerate() {
+                let textura = &gpu.texturas[j.min(gpu.texturas.len() - 1)];
+                gl.bind_vertex_array(Some(malla.vao));
+                gl.bind_texture(glow::TEXTURE_2D, Some(textura.id));
+                gl.uniform_1_i32(self.programa.u_lineas.as_ref(), 0);
+                gl.uniform_3_f32_slice(self.programa.u_color.as_ref(), &[1.0, 1.0, 1.0]);
+
+                if gpu.descartar_caras {
+                    gl.disable(glow::CULL_FACE);
+                } else {
+                    gl.enable(glow::CULL_FACE);
+                }
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(malla.ebo));
+                gl.draw_elements(glow::TRIANGLES, malla.num_indices, glow::UNSIGNED_INT, 0);
+
+                // Bordes de selección: cian en la forma activa, blanco en la
+                // cara elegida y negro en las formas inactivas.
+                let color = if activa && j == plan.cara_sel {
+                    color_cara
+                } else {
+                    color_borde
+                };
+                gl.disable(glow::BLEND);
+                gl.disable(glow::CULL_FACE);
+                gl.uniform_1_i32(self.programa.u_lineas.as_ref(), 1);
+                gl.uniform_3_f32_slice(self.programa.u_color.as_ref(), &color);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(malla.ebo_lineas));
+                gl.draw_elements(glow::LINES, malla.num_lineas, glow::UNSIGNED_INT, 0);
+            }
+        }
+    }
+}
+
+fn matriz_de_transformacion(
+    posicion: [f32; 3],
+    rotacion: [f32; 3],
+    escala: [f32; 3],
+) -> Matrix4<f32> {
+    let traslacion = Translation3::new(posicion[0], posicion[1], posicion[2]).to_homogeneous();
+    let rotacion =
+        UnitQuaternion::from_euler_angles(rotacion[0], rotacion[1], rotacion[2]).to_homogeneous();
+    let escala = Matrix4::from_diagonal(&Vector4::new(escala[0], escala[1], escala[2], 1.0));
+    traslacion * rotacion * escala
+}
+
+fn normal_de(modelo: &Matrix4<f32>) -> Matrix3<f32> {
+    modelo
+        .fixed_slice::<3, 3>(0, 0)
+        .into_owned()
+        .try_inverse()
+        .unwrap_or_else(Matrix3::identity)
+        .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `num_pts()` cuenta los índices dibujados (3 por triángulo), no los
-    /// vértices; para comprobar la malla miramos la lista de coordenadas.
-    fn vertices_de(mesh: &Rc<RefCell<Mesh>>) -> usize {
-        mesh.borrow().coords().read().unwrap().len()
-    }
-
-    /// Crear una malla no necesita OpenGL (solo se sube a la GPU al dibujar),
-    /// así que estos tests sí pueden ejecutarse sin ventana.
     #[test]
-    fn cara_triangular_tiene_tres_vertices() {
-        let verts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let mesh = crear_mesh_cara(&verts, &[0, 1, 2]);
-        assert_eq!(vertices_de(&mesh), 3);
+    fn la_camara_orbital_esta_a_la_distancia_indicada() {
+        let camara = CamaraOrbital::default();
+        let ojo = camara.ojo();
+        assert!(((ojo - camara.objetivo).norm() - camara.distancia).abs() < 1e-4);
+        assert!(camara.vista().iter().all(|v| v.is_finite()));
+        assert!(camara.proyeccion(1.7).iter().all(|v| v.is_finite()));
     }
 
     #[test]
-    fn cara_cuadrada_tiene_cuatro_vertices() {
+    fn acercar_y_alejar_respetan_los_limites() {
+        let mut camara = CamaraOrbital::default();
+        camara.acercar(10_000.0);
+        assert!(camara.distancia >= 0.15);
+        camara.acercar(-10_000.0);
+        assert!(camara.distancia <= 200.0);
+    }
+
+    #[test]
+    fn una_cara_cuadrada_no_dibuja_la_diagonal() {
         let verts = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             [1.0, 1.0, 0.0],
             [0.0, 1.0, 0.0],
         ];
-        let mesh = crear_mesh_cara(&verts, &[0, 1, 2, 3]);
-        assert_eq!(vertices_de(&mesh), 4);
+        let malla = MallaCruda::desde_cara(&verts, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(malla.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(malla.lineas, vec![0, 1, 1, 2, 2, 3, 3, 0]);
+        assert!(!malla.lineas.windows(2).any(|p| p == [0, 2] || p == [2, 0]));
     }
 
     #[test]
-    fn mesh_desde_datos_conserva_los_vertices() {
-        let datos = malla_esfera(2.0, 8);
-        let mesh = mesh_desde_datos(&datos);
-        assert_eq!(vertices_de(&mesh), datos.pos.len());
+    fn los_vertices_van_intercalados_posicion_normal_uv() {
+        let datos = MallaDatos {
+            pos: vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0]],
+            normals: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            uvs: vec![[0.25, 0.5], [0.5, 0.75], [1.0, 1.0]],
+            indices: vec![0, 1, 2],
+        };
+        let malla = MallaCruda::desde_datos(&datos);
+        assert_eq!(malla.vertices.len(), 3 * 8);
+        assert_eq!(
+            &malla.vertices[0..8],
+            &[0.0, 1.0, 2.0, 1.0, 0.0, 0.0, 0.25, 0.5]
+        );
+        assert_eq!(
+            &malla.vertices[8..16],
+            &[3.0, 4.0, 5.0, 0.0, 1.0, 0.0, 0.5, 0.75]
+        );
+        // Un triángulo tiene tres aristas.
+        assert_eq!(malla.lineas, vec![0, 1, 1, 2, 2, 0]);
+    }
+
+    #[test]
+    fn voltear_vertical_cambia_el_orden_de_las_filas() {
+        let pixeles = vec![
+            1, 1, 1, 255, 2, 2, 2, 255, // fila de arriba
+            3, 3, 3, 255, 4, 4, 4, 255, // fila de abajo
+        ];
+        let volteada = voltear_vertical(&pixeles, 2);
+        assert_eq!(
+            volteada,
+            vec![3, 3, 3, 255, 4, 4, 4, 255, 1, 1, 1, 255, 2, 2, 2, 255]
+        );
+    }
+
+    #[test]
+    fn la_raiz_escala_y_rota_sin_perder_la_traslacion() {
+        let mut raiz = RaizEscena::default();
+        raiz.mover(Vector3::new(1.0, 2.0, 3.0));
+        raiz.escalar(2.0);
+        raiz.rotar(0.0, std::f32::consts::FRAC_PI_2, 0.0);
+        let m = raiz.matriz();
+        let origen = m.transform_point(&Point3::origin());
+        assert!((origen.x - 1.0).abs() < 1e-5);
+        assert!((origen.y - 2.0).abs() < 1e-5);
+        assert!((origen.z - 3.0).abs() < 1e-5);
+        let x = m.transform_point(&Point3::new(1.0, 0.0, 0.0));
+        // Rotar 90° sobre Y convierte +X en -Z (y la escala 2 duplica).
+        assert!((x.x - 1.0).abs() < 1e-5);
+        assert!((x.z - (3.0 - 2.0)).abs() < 1e-5);
     }
 }
