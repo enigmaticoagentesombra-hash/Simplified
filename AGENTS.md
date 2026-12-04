@@ -73,15 +73,17 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Botón X para eliminar forma
 - Botón + en la parte inferior derecha (menú contextual) para añadir: Cubo, Cuboide, Pirámide, Esfera, Cilindro, Cono, Cápsula, Plano
 - Selección de forma activa (clic en el nombre)
-- Controles de posición: X/Y/Z con botones ± (paso 0.1, mantén presionado para repetir) + DragValue editable con teclado
-- Controles de rotación: X/Y/Z en grados con botones ± (paso 1°, mantén presionado para repetir) + DragValue editable con teclado
+- Controles de posición: X/Y/Z con botones ± (paso 0.10, mantén presionado para repetir) + DragValue editable con teclado
+- Controles de rotación: X/Y/Z en grados con botones ± (paso 0.10°, mantén presionado para repetir) + DragValue editable con teclado
+- Cada clic suma **un solo paso**: `btn_held` guarda el `egui::Id` del botón que empezó la pulsación; antes el temporizador era compartido y los botones no pulsados lo reiniciaban, así que un clic podía sumar 3 o 4 pasos de golpe
 - Parámetros específicos según tipo (todos con botones ± + DragValue): Escala (cubo), Ancho/Alto/Profundo (cuboide), Escala (pirámide), Radio/Segmentos (esfera), Radio/Alto/Segmentos (cilindro), Radio base/Alto/Segmentos (cono), Ancho/Alto/Segmentos (cápsula), Ancho/Alto (plano)
 - Selector de material (Plástico/Metal/Mate/Espejo)
 - Slider de Transparencia (0 opaco → 1 transparente); se aplica a cualquier material
 - Botones Bloquear/Ocultar por forma (`FormaData.bloqueada/oculta`). Bloqueada: la edición (nombre/posición/rotación/parámetros/material/transparencia), el pintado y Limpiar/Llenar todo se deshabilitan; se muestra aviso. Ocultas: se sacan del render (`set_visible(!oculta)` por frame sobre el nodo de la forma; sin rebuild, los índices de `shape_groups` no cambian)
 
 ### Subpestaña Agrupaciones
-- `GrupoData { nombre, posicion, rotacion(grados→rad), escala }`; `FormaData.grupo: Option<usize>` (índice en `SharedState.grupos`) y `SharedState.grupos: Vec<GrupoData>`
+- `GrupoData { nombre, posicion, rotacion(grados→rad), escala, exportar_como_grupo }`; `FormaData.grupo: Option<usize>` (índice en `SharedState.grupos`) y `SharedState.grupos: Vec<GrupoData>`
+- Cada grupo tiene su casilla **"Exportar como agrupación"** justo debajo del campo de nombre. Encendida (por defecto): el GLB guarda el grupo como nodo padre con sus formas dentro. Apagada: cada forma se exporta como objeto suelto en la raíz del GLB, con la transformación del grupo ya aplicada (posición/rotación/escala horneadas) para que no se mueva de sitio
 - Crear grupo (`crear_grupo`), borrar grupo (`borrar_grupo` reindexa y desagrupa miembros), renombrar
 - Añadir/quitar formas a/de un grupo (`asignar_grupo(forma_idx, Option<usize>)`)
 - Editar posición/rotación/escala del grupo (se aplica a todas sus formas, que se mueven/rotan/escalan juntas)
@@ -127,7 +129,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - El shader custom (`PBR_VERTEX_SRC`/`PBR_FRAGMENT_SRC` embebidos como string const) añade 3 uniforms: `u_spec` (cobertura especular), `u_shine` (brillo/exponente) y `u_mirror` (fuerza de un reflejo "falso de cielo" vía fresnel ~pow(1-ndv,3) muestreando un gradiente de cielo en `normal.y`). La textura se modula y se mezcla con ese cielo
 - Parámetros por material: plástico (0.35, 24, 0.08), metal (0.42, 90, 0.5), mate (0.04, 2, 0.0), espejo (0.35, 300, 0.85). Orden de reflectividad: mate < plástico < metal < espejo (espejo con el fresnel más fuerte y brillo más agudo)
 - La malla usa 3 atributos por vértice (posición, normal, UV). La superficie y los bordes de selección se dibujan con el mismo programa: `u_lineas = 0` sombrea la textura, `u_lineas = 1` pinta un color plano para las aristas
-- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). `parametros()` lo convierte en `alfa`, con mínimo 0.15 para no perder la forma. En `dibujar`, las formas con `alfa < 0.999` se ordenan de atrás hacia delante y se pintan al final con blending (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`); los bordes se pintan sin blending para que queden nítidos
+- Transparencia: `FormaData.transparencia: f32` (0 opaco a 1). `parametros()` lo convierte en `alfa`, con mínimo 0.15 para no perder la forma. `separar_para_dibujo()` deja primero las opacas (escriben profundidad) y después las transparentes (`alfa < 0.999`) ordenadas de atrás hacia delante, con blending (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`) y **sin escribir profundidad** para que no se tapen entre ellas; los bordes se pintan sin blending para que queden nítidos
 - Export GLB: si `transparencia>0` se añade `baseColorFactor:[1,1,1,1-transp]` y `alphaMode:"BLEND"` al material
 
 ## Arquitectura
@@ -141,7 +143,7 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Las texturas 3D se voltean verticalmente al subirse a GPU (`voltear_vertical`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
 - Exportación GLB: `simplified_io::exportar_glb(&ProjectData, &Path)` (antes recibía `SharedState`; la app lo empaqueta con `SharedState::a_proyecto()`). Cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
-- Exportación GLB y grupos: cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Así el GLB respeta la misma jerarquía que el visor (raíz → grupo → forma). Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
+- Exportación GLB y grupos: si `grupo.exportar_como_grupo` está encendido, cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Si está apagado, no se crea nodo de grupo: `transformar_forma_en_grupo()` hornea la transformación del grupo en cada forma y todas cuelgan de la raíz como objetos separados. Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
 - Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling del visor (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
 - El fondo ya no es una sky dome: es un triángulo grande sin VBO (`gl_VertexID`) con un degradado vertical suave (`CIELO_*_SRC`)
@@ -242,7 +244,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - Limitación conocida: las fotos completas ocupan memoria (cada una incluye todos los píxeles); con proyectos muy grandes y 50 pasos puede notarse. Si hiciera falta, se puede bajar el límite o pasar a diferencias por acción más adelante.
 
 ## Versión y migración de proyectos
-- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **2**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
+- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **3**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
 - **Migración antes de convertir**: `importar_glb` no deserializa directamente a `ProjectData`. Primero clona el `extras` como `serde_json::Value` y llama a `migrar_extras`, que trabaja con el JSON en crudo (los nombres de campo pueden haber cambiado), y solo después hace `serde_json::from_value`. Así los errores de campos nuevos no dependen de `#[serde(default)]` disperso por todas las estructuras.
 - **Paso 0 → 1**:
   - Renombra `esfera_segmentos` → `segmentos` (nombre antiguo del mismo dato).
@@ -250,6 +252,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
   - Añade valores por defecto de nivel superior si faltan (`forma_activa`, `tex_size`, `paleta`, `fill_color`, `grupos`).
   - Escribe `version_proyecto = 1`.
 - **Paso 1 → 2**: añade `papelera: []` si falta (los proyectos guardados antes de la papelera no la tienen).
+- **Paso 2 → 3**: añade `exportar_como_grupo: true` a cada grupo que no lo tenga (los grupos antiguos se exportaban como nodo padre, así que el valor correcto es `true`).
 - **Regla para el futuro**: cualquier campo nuevo o renombrado en `ProjectData`, `FormaData` o `GrupoData` debe subir `VERSION_PROYECTO` y añadir su paso en `migrar_extras`. Un archivo con versión mayor que la actual se rechaza con un mensaje claro («se guardó con una versión más nueva… actualiza el programa») en vez de intentar leerlo a medias.
 - **Copia de seguridad**: `importar_glb` marca `ProjectData.migrado_desde` (campo `#[serde(skip)]`, no se guarda) cuando hubo migración. La app lo pasa a `SharedState.migrado_sin_convertir`. La primera vez que se guarde ese proyecto, `guardar_proyecto` llama a `copia_de_seguridad(path)`, que crea `archivo.glb.bak` solo si no existe, y después escribe el archivo nuevo. Así el original queda intacto aunque la migración tenga algún fallo.
 - **Sello de versión al guardar**: `exportar_glb` escribe siempre `extras.version_proyecto = VERSION_PROYECTO`, aunque quien construya el `ProjectData` se olvide de ponerlo. `ruta_copia_de_seguridad` centraliza el nombre `.bak`.
@@ -274,7 +277,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Restaurar**: una forma vuelve al final de la escena y sin grupo (los índices pueden haber cambiado). Un grupo se recrea al final y se vuelven a enlazar por nombre solo las formas **sin grupo**, para no robarle miembros a otro grupo. Un grupo no borra a sus formas: al borrarlo, sus miembros quedan sueltos.
 - La papelera aparece en la pestaña Proyecto con cada elemento, las horas que le quedan y un botón **Restaurar**; **Vaciar papelera** pide confirmación antes de borrar de verdad.
 - Como la papelera y el borrado/restauración entran en `huella()`, deshacer/rehacer también los recupera.
-- Tests: core (`la_papelera_expira_a_las_48_horas`, `las_horas_restantes_se_redondean_hacia_arriba`, `limpiar_la_papelera_quita_solo_lo_expirado`), io (`migra_un_proyecto_v1_a_la_papelera_vacia`, `la_papelera_expirada_no_sobrevive_al_abrir`, `los_ajustes_se_leen_y_se_guardan`), app (`borrar_mueve_a_la_papelera_y_restaurar_devuelve`, `restaurar_un_grupo_vuelve_a_enlazar_sus_miembros`, `sin_confirmacion_el_borrado_va_directo_a_la_papelera`, `la_pestana_proyecto_se_dibuja_con_papelera`). Total **40 tests** (9 core + 4 geometry + 12 io + 3 render + 12 app), clippy 0 avisos.
+- Tests: core (`la_papelera_expira_a_las_48_horas`, `las_horas_restantes_se_redondean_hacia_arriba`, `limpiar_la_papelera_quita_solo_lo_expirado`), io (`migra_un_proyecto_v1_a_la_papelera_vacia`, `la_papelera_expirada_no_sobrevive_al_abrir`, `los_ajustes_se_leen_y_se_guardan`), app (`borrar_mueve_a_la_papelera_y_restaurar_devuelve`, `restaurar_un_grupo_vuelve_a_enlazar_sus_miembros`, `sin_confirmacion_el_borrado_va_directo_a_la_papelera`, `la_pestana_proyecto_se_dibuja_con_papelera`). Total **49 tests** (9 core + 4 geometry + 14 io + 2 materials + 8 render + 12 app), clippy 0 avisos.
 
 ## Aspecto visual (tema oscuro con acento cian)
 - El editor egui usa un tema **oscuro moderno con acento cian**. No se cambió la organización de pestañas ni de secciones: solo la piel (colores, tipografía, espacios, esquinas y jerarquía de botones).
@@ -286,7 +289,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - Los botones `−` y `+` de posición/rotación/parámetros son compactos (`btn_repeat()` reduce el ancho solo para textos de un carácter) y las filas de caras y de acciones del proyecto usan `horizontal_wrapped`, de modo que nada se corta si la ventana se estrecha.
 - El lienzo de pintura se centra horizontalmente en el panel; antes quedaba pegado a la izquierda.
 - Este cambio empezó siendo solo del **editor egui**; después el visor se integró en la misma ventana (ver «Fase 5»).
-- Verificación tras el cambio visual: `cargo build`, `cargo clippy --workspace --all-targets` (0 avisos) y `cargo test --workspace` (**40 tests**) siguen pasando. Se revisó a ojo con capturas de las cuatro pestañas en X11.
+- Verificación tras el cambio visual: `cargo build`, `cargo clippy --workspace --all-targets` (0 avisos) y `cargo test --workspace` (**49 tests**) siguen pasando. Se revisó a ojo con capturas de las cuatro pestañas en X11.
 
 ## Fase 5 completada: una sola ventana (visor glow + editor flotante)
 - **Decisión**: en vez de mantener dos ventanas nativas (kiss3d + eframe), el visor 3D se pinta **dentro** de la ventana de eframe. Así el editor y la escena viven en la misma ventana del sistema operativo, que era el objetivo.
@@ -301,6 +304,12 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Limpieza**: eliminados `usar_kiss3d`, la ventana secundaria, el hilo de render y el `Drop` con limpieza de GPU. `UiApp::on_exit` llama a `renderer.destruir(gl)` mientras el contexto sigue vivo.
 - **Verificación en X11** (pantalla 1366×768): la app abre en una sola ventana, el cielo llena el fondo, el cubo por defecto se ve con bordes cian y la cara seleccionada en blanco, la cámara gira/desplaza/acerca, las flechas mueven la escena, el editor queda anclado a la derecha, se oculta y se recupera, las cuatro pestañas se ven completas y los proyectos reales de `simplified_proyectos/` no se tocaron (solo se listaron).
 - **Tests**: `cargo test --offline --workspace` en verde (45: 9 core + 4 geometry + 12 io + 2 materials + 12 app + 6 render) y `cargo clippy --offline --workspace --all-targets` con 0 avisos.
+
+## Pulido: transparencias, exportación por grupo y pasos
+- **Transparencias corregidas**: antes el bucle dibujaba primero las transparentes y después las opacas (al revés de lo que decía el comentario) y las transparentes escribían profundidad, así que se tapaban entre ellas. Ahora `separar_para_dibujo()` dibuja primero las opacas y luego las transparentes de atrás hacia delante con `depth_mask(false)`. El orden usa el centro transformado por `RaizEscena`, no solo por el grupo/forma.
+- **Exportar como agrupación**: `GrupoData.exportar_como_grupo` (por defecto `true`) se edita con una casilla debajo del nombre del grupo. Encendida: nodo padre con `children`. Apagada: `transformar_forma_en_grupo()` compone `T·R·S` del grupo con `T·R` de la forma, hornea el resultado en el nodo de la forma y la cuelga de la raíz como objeto suelto. La rotación se compone multiplicando cuaterniones `[x,y,z,w]`; la posición aplica la escala del grupo y luego su rotación. `VERSION_PROYECTO` subió a **3** y `migrar_extras` añade la marca a los grupos viejos.
+- **Pasos de − / +**: un clic suma exactamente `PASO_POSICION = 0.10`, `PASO_ROTACION = 0.10°` o `PASO_ESCALA = 0.10`. El bug era que `btn_held` compartía `btn_start`/`btn_last` entre todos los botones; los botones no pulsados los reiniciaban cada frame y el pulsado volvía a entrar por la rama de "primer clic", sumando varias veces. Ahora `btn_activo: Option<egui::Id>` identifica el botón que mantiene la pulsación.
+- Tests nuevos: `exportar_grupo_desactivado_deja_objetos_sueltos`, `migra_grupos_viejos_con_exportacion_activada` (io) y `las_transparentes_se_dibujan_despues_y_de_lejos_a_cerca` (render). Verificado en X11: un clic en posición suma 0.10, la transparencia deja ver los ejes a través del cubo y la casilla aparece debajo del nombre del grupo.
 
 ## Ideas en espera (no implementar todavía)
 - **Polígonos personalizables por extrusión 2D**: el usuario dibuja un contorno plano (cuadrado, L, estrella, silueta) y le da grosor; el programa copia el contorno delante y detrás y une los bordes. Es la misma idea que el cuboide actual, pero con la silueta que el usuario quiera. Encaja con `shape_vertices`/`shape_faces` y con el pintado por cara; haría falta una `FormaTipo::Personalizada` (o equivalente), triangulación de caras cóncavas ("ear clipping"), UVs por cara y un editor 2D con cuadrícula. El usuario pidió dejarlo en la lista de espera por ahora; no hay fecha ni decisión de hacerlo antes o después del animador.

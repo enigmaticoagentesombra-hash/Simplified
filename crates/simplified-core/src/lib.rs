@@ -33,12 +33,22 @@ pub enum FormaTipo {
     Plano,
 }
 
+fn exportar_como_grupo_por_defecto() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct GrupoData {
     pub nombre: String,
     pub posicion: [f32; 3],
     pub rotacion: [f32; 3],
     pub escala: [f32; 3],
+    /// Si es `true`, el GLB guarda el grupo como un nodo padre con sus formas
+    /// dentro, para que en Blender/Godot se puedan mover juntas. Si es
+    /// `false`, cada forma se exporta como un objeto suelto con la
+    /// transformación del grupo ya aplicada.
+    #[serde(default = "exportar_como_grupo_por_defecto")]
+    pub exportar_como_grupo: bool,
 }
 
 impl Default for GrupoData {
@@ -48,6 +58,7 @@ impl Default for GrupoData {
             posicion: [0.0, 0.0, 0.0],
             rotacion: [0.0, 0.0, 0.0],
             escala: [1.0, 1.0, 1.0],
+            exportar_como_grupo: true,
         }
     }
 }

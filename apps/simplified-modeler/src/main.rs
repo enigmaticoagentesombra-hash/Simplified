@@ -173,6 +173,7 @@ impl SharedState {
             f32s(&g.posicion, &mut h);
             f32s(&g.rotacion, &mut h);
             f32s(&g.escala, &mut h);
+            g.exportar_como_grupo.hash(&mut h);
         }
         // La papelera también forma parte del documento: borrar o restaurar
         // debe crear un paso de deshacer.
@@ -445,8 +446,9 @@ fn main() {
         editing_paleta: None,
         show_fill_picker: false,
         proyectos: listar_proyectos(),
-        btn_start: 0.0,
-        btn_last: 0.0,
+        btn_activo: None,
+        btn_inicio: 0.0,
+        btn_ultimo: 0.0,
         lang: Lang::Es,
         borrado_pendiente: None,
         historial: Vec::new(),
@@ -705,6 +707,7 @@ struct Texts {
     transparencia: &'static str,
     basico: &'static str,
     agrupaciones: &'static str,
+    exportar_grupo: &'static str,
     nuevo_grupo: &'static str,
     anadir_a_grupo: &'static str,
     quitar_del_grupo: &'static str,
@@ -796,6 +799,7 @@ const TEXTS: [Texts; 3] = [
         transparencia: "Transparencia:",
         basico: "Básico",
         agrupaciones: "Agrupaciones",
+        exportar_grupo: "Exportar como agrupación",
         nuevo_grupo: "Nuevo grupo",
         anadir_a_grupo: "Agregar forma al grupo",
         quitar_del_grupo: "Quitar",
@@ -884,6 +888,7 @@ const TEXTS: [Texts; 3] = [
         transparencia: "Transparency:",
         basico: "Basic",
         agrupaciones: "Groups",
+        exportar_grupo: "Export as group",
         nuevo_grupo: "New group",
         anadir_a_grupo: "Add shape to group",
         quitar_del_grupo: "Remove",
@@ -972,6 +977,7 @@ const TEXTS: [Texts; 3] = [
         transparencia: "Transparence:",
         basico: "Basique",
         agrupaciones: "Groupes",
+        exportar_grupo: "Exporter comme groupe",
         nuevo_grupo: "Nouveau groupe",
         anadir_a_grupo: "Ajouter la forme au groupe",
         quitar_del_grupo: "Retirer",
@@ -1201,6 +1207,12 @@ fn boton_pestana(ui: &mut egui::Ui, activo: bool, texto: &str) -> egui::Response
     )
 }
 
+/// Cuánto suma o resta un clic en los botones − / + de la interfaz.
+/// La repetición al mantener pulsado usa estos mismos pasos.
+const PASO_POSICION: f32 = 0.10;
+const PASO_ROTACION: f32 = 0.10;
+const PASO_ESCALA: f32 = 0.10;
+
 struct UiApp {
     state: Arc<Mutex<SharedState>>,
     show_color_picker: bool,
@@ -1215,8 +1227,11 @@ struct UiApp {
     editing_paleta: Option<usize>,
     show_fill_picker: bool,
     proyectos: Vec<String>,
-    btn_start: f64,
-    btn_last: f64,
+    /// Botón que está siendo mantenido, para que la repetición de − y + no se
+    /// mezcle entre botones distintos.
+    btn_activo: Option<egui::Id>,
+    btn_inicio: f64,
+    btn_ultimo: f64,
     lang: Lang,
     borrado_pendiente: Option<BorradoPendiente>,
     /// Fotos del documento para deshacer/rehacer.
@@ -1934,23 +1949,32 @@ impl eframe::App for UiApp {
 
 impl UiApp {
     fn btn_held(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
+        let id = response.id;
         if response.is_pointer_button_down_on() {
             let now = ui.input(|i| i.time);
-            if self.btn_start == 0.0 {
-                self.btn_start = now;
-                self.btn_last = now;
+            // Solo el botón que empezó la pulsación lleva el temporizador.
+            // Antes el estado era compartido y los botones que no estaban
+            // pulsados lo reiniciaban, así que un clic podía sumar varias
+            // veces (por ejemplo, 0,40 en vez de 0,10).
+            if self.btn_activo != Some(id) {
+                self.btn_activo = Some(id);
+                self.btn_inicio = now;
+                self.btn_ultimo = now;
                 return true;
             }
-            let held = now - self.btn_start;
-            let since_last = now - self.btn_last;
+            let held = now - self.btn_inicio;
+            let since_last = now - self.btn_ultimo;
             if (held < 0.5 && since_last >= 0.4) || (held >= 0.5 && since_last >= 0.08) {
-                self.btn_last = now;
+                self.btn_ultimo = now;
                 return true;
             }
             false
         } else {
-            self.btn_start = 0.0;
-            self.btn_last = 0.0;
+            if self.btn_activo == Some(id) {
+                self.btn_activo = None;
+                self.btn_inicio = 0.0;
+                self.btn_ultimo = 0.0;
+            }
             false
         }
     }
@@ -2412,7 +2436,7 @@ impl UiApp {
                     };
                     ui.label(self.tx().x);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[0], -0.1);
+                        change(&mut forma.posicion[0], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut forma.posicion[0])
@@ -2420,11 +2444,11 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[0], 0.1);
+                        change(&mut forma.posicion[0], PASO_POSICION);
                     }
                     ui.label(self.tx().y);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[1], -0.1);
+                        change(&mut forma.posicion[1], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut forma.posicion[1])
@@ -2432,11 +2456,11 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[1], 0.1);
+                        change(&mut forma.posicion[1], PASO_POSICION);
                     }
                     ui.label(self.tx().z);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[2], -0.1);
+                        change(&mut forma.posicion[2], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut forma.posicion[2])
@@ -2444,7 +2468,7 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[2], 0.1);
+                        change(&mut forma.posicion[2], PASO_POSICION);
                     }
                 });
 
@@ -2464,7 +2488,7 @@ impl UiApp {
                     };
                     ui.label(self.tx().x);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[0], -1.0);
+                        change(&mut rot_deg[0], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[0])
@@ -2473,11 +2497,11 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[0], 1.0);
+                        change(&mut rot_deg[0], PASO_ROTACION);
                     }
                     ui.label(self.tx().y);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[1], -1.0);
+                        change(&mut rot_deg[1], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[1])
@@ -2486,11 +2510,11 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[1], 1.0);
+                        change(&mut rot_deg[1], PASO_ROTACION);
                     }
                     ui.label(self.tx().z);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[2], -1.0);
+                        change(&mut rot_deg[2], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[2])
@@ -2499,7 +2523,7 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[2], 1.0);
+                        change(&mut rot_deg[2], PASO_ROTACION);
                     }
                 });
                 if rot_deg != old_rot {
@@ -2647,6 +2671,12 @@ impl UiApp {
                 encabezado(ui, &grupo.nombre);
                 ui.label(self.tx().nombre);
                 ui.text_edit_singleline(&mut grupo.nombre);
+                if ui
+                    .checkbox(&mut grupo.exportar_como_grupo, self.tx().exportar_grupo)
+                    .changed()
+                {
+                    state.dirty = true;
+                }
 
                 ui.separator();
                 ui.label(self.tx().bloquear_direccion);
@@ -2658,7 +2688,7 @@ impl UiApp {
                         |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
                     ui.label(self.tx().x);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[0], -0.1);
+                        change(&mut grupo.posicion[0], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.posicion[0])
@@ -2666,11 +2696,11 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[0], 0.1);
+                        change(&mut grupo.posicion[0], PASO_POSICION);
                     }
                     ui.label(self.tx().y);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[1], -0.1);
+                        change(&mut grupo.posicion[1], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.posicion[1])
@@ -2678,11 +2708,11 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[1], 0.1);
+                        change(&mut grupo.posicion[1], PASO_POSICION);
                     }
                     ui.label(self.tx().z);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[2], -0.1);
+                        change(&mut grupo.posicion[2], -PASO_POSICION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.posicion[2])
@@ -2690,7 +2720,7 @@ impl UiApp {
                             .range(-10.0..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[2], 0.1);
+                        change(&mut grupo.posicion[2], PASO_POSICION);
                     }
                 });
 
@@ -2710,7 +2740,7 @@ impl UiApp {
                     };
                     ui.label(self.tx().x);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[0], -1.0);
+                        change(&mut rot_deg[0], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[0])
@@ -2719,11 +2749,11 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[0], 1.0);
+                        change(&mut rot_deg[0], PASO_ROTACION);
                     }
                     ui.label(self.tx().y);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[1], -1.0);
+                        change(&mut rot_deg[1], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[1])
@@ -2732,11 +2762,11 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[1], 1.0);
+                        change(&mut rot_deg[1], PASO_ROTACION);
                     }
                     ui.label(self.tx().z);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[2], -1.0);
+                        change(&mut rot_deg[2], -PASO_ROTACION);
                     }
                     ui.add(
                         egui::DragValue::new(&mut rot_deg[2])
@@ -2745,7 +2775,7 @@ impl UiApp {
                             .suffix("°"),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[2], 1.0);
+                        change(&mut rot_deg[2], PASO_ROTACION);
                     }
                 });
                 if rot_deg != old_rot {
@@ -2768,7 +2798,7 @@ impl UiApp {
                     };
                     ui.label(self.tx().x);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[0], -0.05);
+                        change(&mut grupo.escala[0], -PASO_ESCALA);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.escala[0])
@@ -2776,11 +2806,11 @@ impl UiApp {
                             .range(0.1..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[0], 0.05);
+                        change(&mut grupo.escala[0], PASO_ESCALA);
                     }
                     ui.label(self.tx().y);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[1], -0.05);
+                        change(&mut grupo.escala[1], -PASO_ESCALA);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.escala[1])
@@ -2788,11 +2818,11 @@ impl UiApp {
                             .range(0.1..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[1], 0.05);
+                        change(&mut grupo.escala[1], PASO_ESCALA);
                     }
                     ui.label(self.tx().z);
                     if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[2], -0.05);
+                        change(&mut grupo.escala[2], -PASO_ESCALA);
                     }
                     ui.add(
                         egui::DragValue::new(&mut grupo.escala[2])
@@ -2800,7 +2830,7 @@ impl UiApp {
                             .range(0.1..=10.0),
                     );
                     if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[2], 0.05);
+                        change(&mut grupo.escala[2], PASO_ESCALA);
                     }
                 });
                 if grupo.escala != old_escala {
@@ -3158,8 +3188,9 @@ mod tests {
             editing_paleta: None,
             show_fill_picker: false,
             proyectos: Vec::new(),
-            btn_start: 0.0,
-            btn_last: 0.0,
+            btn_activo: None,
+            btn_inicio: 0.0,
+            btn_ultimo: 0.0,
             lang: Lang::Es,
             borrado_pendiente: None,
             historial: Vec::new(),

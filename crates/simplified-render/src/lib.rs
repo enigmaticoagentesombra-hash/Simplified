@@ -848,24 +848,19 @@ impl Renderer {
             gl.uniform_3_f32_slice(self.programa.u_camara.as_ref(), &[ojo.x, ojo.y, ojo.z]);
         }
 
-        // Las formas transparentes se dibujan al final, de atrás hacia delante.
-        let mut orden: Vec<usize> = (0..self.plan.len()).collect();
-        orden.sort_by(|&a, &b| {
-            let da = (self.plan[a].centro - ojo).norm_squared();
-            let db = (self.plan[b].centro - ojo).norm_squared();
-            db.total_cmp(&da)
-        });
+        // Primero las formas opacas: escriben profundidad y tapan lo que está
+        // detrás. Después las transparentes, de atrás hacia delante y sin
+        // escribir profundidad, para que se mezclen bien entre ellas y no se
+        // tapen unas a otras.
+        let (opacas, transparentes) = separar_para_dibujo(&self.plan, &ojo, &raiz_matriz);
 
-        for &i in &orden {
-            if self.plan[i].oculta || !self.plan[i].transparente {
-                continue;
-            }
+        for &i in &opacas {
             self.dibujar_forma(gl, i, &vista, &proyeccion, &raiz_matriz);
         }
-        for &i in &orden {
-            if self.plan[i].oculta || self.plan[i].transparente {
-                continue;
-            }
+        unsafe {
+            gl.depth_mask(false);
+        }
+        for &i in &transparentes {
             self.dibujar_forma(gl, i, &vista, &proyeccion, &raiz_matriz);
         }
 
@@ -969,6 +964,38 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Separa las formas que hay que dibujar en opacas y transparentes.
+///
+/// Las opacas pueden ir en cualquier orden (la prueba de profundidad decide
+/// quién gana). Las transparentes se ordenan de la más lejana a la más cercana
+/// a la cámara, porque el mezclado de colores depende del orden.
+fn separar_para_dibujo(
+    plan: &[PlanForma],
+    ojo: &Point3<f32>,
+    raiz: &Matrix4<f32>,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut opacas = Vec::new();
+    let mut transparentes = Vec::new();
+    for (i, forma) in plan.iter().enumerate() {
+        if forma.oculta {
+            continue;
+        }
+        if forma.transparente {
+            transparentes.push(i);
+        } else {
+            opacas.push(i);
+        }
+    }
+    transparentes.sort_by(|&a, &b| {
+        let centro_a = raiz.transform_point(&plan[a].centro);
+        let centro_b = raiz.transform_point(&plan[b].centro);
+        let da = (centro_a - ojo).norm_squared();
+        let db = (centro_b - ojo).norm_squared();
+        db.total_cmp(&da)
+    });
+    (opacas, transparentes)
 }
 
 fn matriz_de_transformacion(
@@ -1076,6 +1103,38 @@ mod tests {
         // Z: azul.
         assert_eq!(&v[24..30], &[0.0, 0.0, -LARGO_EJES, 0.20, 0.45, 0.95]);
         assert_eq!(&v[30..36], &[0.0, 0.0, LARGO_EJES, 0.20, 0.45, 0.95]);
+    }
+
+    #[test]
+    fn las_transparentes_se_dibujan_despues_y_de_lejos_a_cerca() {
+        use simplified_core::MaterialTipo;
+
+        fn plan_forma(centro: [f32; 3], transparencia: f32, oculta: bool) -> PlanForma {
+            PlanForma {
+                modelo: Matrix4::identity(),
+                centro: Point3::new(centro[0], centro[1], centro[2]),
+                params: parametros(MaterialTipo::Plastico, transparencia),
+                oculta,
+                transparente: transparencia > 0.0,
+                activa: false,
+                cara_sel: 0,
+            }
+        }
+
+        let plan = vec![
+            plan_forma([0.0, 0.0, 5.0], 0.0, false),  // opaca
+            plan_forma([0.0, 0.0, 1.0], 0.5, false),  // transparente intermedia
+            plan_forma([0.0, 0.0, 10.0], 0.5, false), // transparente cercana
+            plan_forma([0.0, 0.0, 0.0], 0.5, false),  // transparente lejana
+            plan_forma([0.0, 0.0, 15.0], 0.5, true),  // oculta: no se dibuja
+        ];
+        let ojo = Point3::new(0.0, 0.0, 20.0);
+        let (opacas, transparentes) = separar_para_dibujo(&plan, &ojo, &Matrix4::identity());
+
+        assert_eq!(opacas, vec![0]);
+        // La cámara está en z=20: primero la más lejana (z=0), después z=1
+        // y por último la más cercana (z=10).
+        assert_eq!(transparentes, vec![3, 1, 2]);
     }
 
     #[test]

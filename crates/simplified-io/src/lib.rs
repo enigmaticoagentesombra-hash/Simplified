@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 2;
+pub const VERSION_PROYECTO: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -228,6 +228,66 @@ fn euler_a_quaternion(roll: f32, pitch: f32, yaw: f32) -> [f32; 4] {
         cr * cp * sy - sr * sp * cy,
         cr * cp * cy + sr * sp * sy,
     ]
+}
+
+/// Multiplica dos cuaterniones en formato `[x, y, z, w]`.
+fn multiplicar_quaterniones(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// Rota un vector con un cuaternión unitario `[x, y, z, w]`.
+fn rotar_vector(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[0], q[1], q[2]];
+    let s = q[3];
+    let uv = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let uuv = [
+        u[1] * uv[2] - u[2] * uv[1],
+        u[2] * uv[0] - u[0] * uv[2],
+        u[0] * uv[1] - u[1] * uv[0],
+    ];
+    [
+        v[0] + 2.0 * (s * uv[0] + uuv[0]),
+        v[1] + 2.0 * (s * uv[1] + uuv[1]),
+        v[2] + 2.0 * (s * uv[2] + uuv[2]),
+    ]
+}
+
+/// Transformación final de una forma cuando su grupo **no** se exporta como
+/// nodo padre: la posición, rotación y escala del grupo se aplican a la forma
+/// y el resultado se guarda en un único nodo.
+///
+/// Con escala uniforme la composición es exacta. Con escala no uniforme y una
+/// forma rotada podría aparecer un pequeño cizallamiento que glTF no puede
+/// representar en un nodo; en ese caso se conserva la aproximación más cercana.
+fn transformar_forma_en_grupo(
+    grupo: &GrupoData,
+    forma: &FormaData,
+) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let qg = euler_a_quaternion(grupo.rotacion[0], grupo.rotacion[1], grupo.rotacion[2]);
+    let qf = euler_a_quaternion(forma.rotacion[0], forma.rotacion[1], forma.rotacion[2]);
+    let posicion_local = [
+        grupo.escala[0] * forma.posicion[0],
+        grupo.escala[1] * forma.posicion[1],
+        grupo.escala[2] * forma.posicion[2],
+    ];
+    let desplazamiento = rotar_vector(qg, posicion_local);
+    let posicion = [
+        grupo.posicion[0] + desplazamiento[0],
+        grupo.posicion[1] + desplazamiento[1],
+        grupo.posicion[2] + desplazamiento[2],
+    ];
+    (posicion, multiplicar_quaterniones(qg, qf), grupo.escala)
 }
 
 fn add_primitive_gltf(
@@ -449,18 +509,34 @@ pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, Strin
         nodos_de_forma.push(node_idx);
     }
 
-    // Jerarquía de grupos: en el visor, una forma dentro de un grupo cuelga de
-    // un nodo "grupo" (raíz → grupo → forma). En el GLB hacemos lo mismo para
-    // que al abrirlo en Blender/Unity quede en el mismo sitio que se ve.
+    // Jerarquía de grupos. Con "Exportar como agrupación" encendido, la forma
+    // cuelga de un nodo "grupo" (raíz → grupo → forma), igual que en el visor.
+    // Apagado, la transformación del grupo se hornea en cada forma y todas
+    // quedan como objetos sueltos en la raíz del GLB.
     let mut hijos_de_grupo: Vec<Vec<u32>> = vec![Vec::new(); proyecto.grupos.len()];
     for (i, forma) in proyecto.formas.iter().enumerate() {
         match forma.grupo {
-            Some(g) if g < proyecto.grupos.len() => hijos_de_grupo[g].push(nodos_de_forma[i]),
+            Some(g) if g < proyecto.grupos.len() => {
+                let grupo = &proyecto.grupos[g];
+                if grupo.exportar_como_grupo {
+                    hijos_de_grupo[g].push(nodos_de_forma[i]);
+                } else {
+                    let (posicion, rotacion, escala) = transformar_forma_en_grupo(grupo, forma);
+                    let nodo = &mut nodes[nodos_de_forma[i] as usize];
+                    nodo["translation"] = serde_json::json!(posicion);
+                    nodo["rotation"] = serde_json::json!(rotacion);
+                    nodo["scale"] = serde_json::json!(escala);
+                    scene_nodes.push(nodos_de_forma[i]);
+                }
+            }
             // Forma suelta (sin grupo): cuelga directamente de la raíz.
             _ => scene_nodes.push(nodos_de_forma[i]),
         }
     }
     for (gi, grupo) in proyecto.grupos.iter().enumerate() {
+        if !grupo.exportar_como_grupo {
+            continue;
+        }
         let q = euler_a_quaternion(grupo.rotacion[0], grupo.rotacion[1], grupo.rotacion[2]);
         let node_idx = nodes.len() as u32;
         nodes.push(serde_json::json!({
@@ -597,6 +673,17 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
     obj.entry("grupos").or_insert(serde_json::json!([]));
     // v2 añadió la papelera; los proyectos anteriores no la tienen.
     obj.entry("papelera").or_insert(serde_json::json!([]));
+    // v3 añadió "Exportar como agrupación" a cada grupo. Los grupos antiguos
+    // se exportaban como nodo padre, así que el valor por defecto es `true`.
+    if let Some(grupos) = obj.get_mut("grupos").and_then(|v| v.as_array_mut()) {
+        for grupo in grupos {
+            if let Some(grupo_obj) = grupo.as_object_mut() {
+                grupo_obj
+                    .entry("exportar_como_grupo")
+                    .or_insert(serde_json::json!(true));
+            }
+        }
+    }
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -794,6 +881,7 @@ mod tests {
             posicion: [1.0, 2.0, 3.0],
             rotacion: [0.0, 0.0, 0.0],
             escala: [2.0, 2.0, 2.0],
+            exportar_como_grupo: true,
         });
         proyecto.formas[1].grupo = Some(0);
 
@@ -816,6 +904,66 @@ mod tests {
         assert_eq!(grupo["translation"], serde_json::json!([1.0, 2.0, 3.0]));
         assert_eq!(grupo["scale"], serde_json::json!([2.0, 2.0, 2.0]));
         assert_eq!(grupo["children"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn exportar_grupo_desactivado_deja_objetos_sueltos() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto
+            .formas
+            .push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
+        proyecto.grupos.push(GrupoData {
+            nombre: "G".into(),
+            posicion: [1.0, 2.0, 3.0],
+            rotacion: [0.0, 0.0, 0.0],
+            escala: [2.0, 2.0, 2.0],
+            exportar_como_grupo: false,
+        });
+        proyecto.formas[1].grupo = Some(0);
+        proyecto.formas[1].posicion = [0.5, 0.0, 0.0];
+
+        let path = ruta("grupos_sueltos.glb");
+        exportar_glb(&proyecto, &path).expect("exportar_glb");
+
+        let root = json_de_glb(&path);
+        let escena: Vec<u64> = root["scenes"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        // No hay nodo de grupo: las dos formas cuelgan de la raíz.
+        assert_eq!(escena, vec![0, 1]);
+        assert_eq!(root["nodes"].as_array().unwrap().len(), 2);
+
+        // La transformación del grupo quedó aplicada a la forma.
+        let forma = &root["nodes"][1];
+        assert_eq!(forma["translation"], serde_json::json!([2.0, 2.0, 3.0]));
+        assert_eq!(forma["rotation"], serde_json::json!([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(forma["scale"], serde_json::json!([2.0, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn migra_grupos_viejos_con_exportacion_activada() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.grupos.push(GrupoData::default());
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(2);
+        extras["grupos"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("exportar_como_grupo");
+
+        let path = ruta("v2_grupo.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v2 debe migrar");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, Some(2));
+        assert!(data.grupos[0].exportar_como_grupo);
     }
 
     #[test]
