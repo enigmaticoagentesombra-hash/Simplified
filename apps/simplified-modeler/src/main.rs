@@ -465,10 +465,20 @@ fn main() {
         vaciar_pendiente: false,
     };
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(400.0, 560.0)),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(egui::vec2(440.0, 720.0))
+            .with_min_inner_size(egui::vec2(360.0, 500.0)),
         ..Default::default()
     };
-    eframe::run_native("Simplified 3D", opts, Box::new(|_| Ok(Box::new(app)))).ok();
+    eframe::run_native(
+        "Simplified 3D",
+        opts,
+        Box::new(|cc| {
+            configurar_estilo(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+    .ok();
 }
 
 // ============================================================
@@ -973,6 +983,198 @@ const TEXTS: [Texts; 3] = [
         borrado_a_papelera: "«{}» déplacé dans la corbeille. Il sera supprimé définitivement dans 48 h.",
     },
 ];
+
+// ============================================================
+// Tema visual
+// ============================================================
+// Paleta en un solo sitio: fondo, superficies, textos y acento.
+const FONDO: egui::Color32 = egui::Color32::from_rgb(0x14, 0x16, 0x1b);
+const SUPERFICIE: egui::Color32 = egui::Color32::from_rgb(0x23, 0x27, 0x31);
+const SUPERFICIE_ALT: egui::Color32 = egui::Color32::from_rgb(0x2d, 0x33, 0x3f);
+const ENTRADA: egui::Color32 = egui::Color32::from_rgb(0x10, 0x12, 0x16);
+const BORDE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x3a, 0x48);
+const TEXTO: egui::Color32 = egui::Color32::from_rgb(0xe7, 0xea, 0xf2);
+const TEXTO_SUAVE: egui::Color32 = egui::Color32::from_rgb(0x9b, 0xa4, 0xb4);
+const ACENTO: egui::Color32 = egui::Color32::from_rgb(0x35, 0xd0, 0xdc);
+const ACENTO_OSCURO: egui::Color32 = egui::Color32::from_rgb(0x1d, 0x94, 0x9f);
+const ACENTO_TEXTO: egui::Color32 = egui::Color32::from_rgb(0x06, 0x17, 0x1a);
+const PELIGRO: egui::Color32 = egui::Color32::from_rgb(0xf0, 0x5a, 0x5a);
+const AVISO: egui::Color32 = egui::Color32::from_rgb(0xf5, 0xb0, 0x4b);
+
+/// Aplica el tema oscuro moderno. Se llama una sola vez al arrancar.
+fn configurar_estilo(ctx: &egui::Context) {
+    use egui::style::WidgetVisuals;
+    use egui::{FontFamily, FontId, Margin, Rounding, Shadow, Stroke, TextStyle, Vec2};
+
+    // Inter para el texto normal; si falta algún glifo, egui cae a las
+    // fuentes de siempre. La licencia está en assets/Inter-LICENSE.txt.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/InterVariable.ttf")),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter".to_owned());
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.style()).clone();
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.panel_fill = FONDO;
+    visuals.window_fill = SUPERFICIE;
+    visuals.extreme_bg_color = ENTRADA;
+    visuals.faint_bg_color = SUPERFICIE;
+    visuals.code_bg_color = ENTRADA;
+    visuals.window_stroke = Stroke::new(1.0, BORDE);
+    visuals.window_rounding = Rounding::same(12.0);
+    visuals.menu_rounding = Rounding::same(8.0);
+    visuals.window_shadow = Shadow {
+        offset: Vec2::new(0.0, 10.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: egui::Color32::from_black_alpha(150),
+    };
+    visuals.popup_shadow = Shadow {
+        offset: Vec2::new(0.0, 6.0),
+        blur: 18.0,
+        spread: 0.0,
+        color: egui::Color32::from_black_alpha(120),
+    };
+    visuals.selection.bg_fill = ACENTO;
+    visuals.selection.stroke = Stroke::new(1.0, ACENTO_TEXTO);
+    visuals.hyperlink_color = ACENTO;
+    visuals.warn_fg_color = AVISO;
+    visuals.error_fg_color = PELIGRO;
+    visuals.slider_trailing_fill = true;
+    visuals.striped = false;
+    visuals.window_highlight_topmost = false;
+    visuals.button_frame = true;
+    visuals.indent_has_left_vline = true;
+
+    let radio = Rounding::same(8.0);
+    visuals.widgets.noninteractive = WidgetVisuals {
+        bg_fill: SUPERFICIE,
+        weak_bg_fill: SUPERFICIE,
+        bg_stroke: Stroke::new(1.0, BORDE),
+        rounding: radio,
+        fg_stroke: Stroke::new(1.0, TEXTO),
+        expansion: 0.0,
+    };
+    visuals.widgets.inactive = WidgetVisuals {
+        bg_fill: SUPERFICIE,
+        weak_bg_fill: SUPERFICIE,
+        bg_stroke: Stroke::new(1.0, BORDE),
+        rounding: radio,
+        fg_stroke: Stroke::new(1.0, TEXTO),
+        expansion: 0.0,
+    };
+    visuals.widgets.hovered = WidgetVisuals {
+        bg_fill: SUPERFICIE_ALT,
+        weak_bg_fill: SUPERFICIE_ALT,
+        bg_stroke: Stroke::new(1.0, ACENTO_OSCURO),
+        rounding: radio,
+        fg_stroke: Stroke::new(1.0, egui::Color32::WHITE),
+        expansion: 0.0,
+    };
+    visuals.widgets.active = WidgetVisuals {
+        bg_fill: ACENTO_OSCURO,
+        weak_bg_fill: ACENTO_OSCURO,
+        bg_stroke: Stroke::new(1.0, ACENTO),
+        rounding: radio,
+        fg_stroke: Stroke::new(1.0, egui::Color32::WHITE),
+        expansion: 0.0,
+    };
+    visuals.widgets.open = visuals.widgets.active;
+    style.visuals = visuals;
+
+    style.spacing.item_spacing = Vec2::new(7.0, 7.0);
+    style.spacing.button_padding = Vec2::new(9.0, 6.0);
+    style.spacing.interact_size = Vec2::new(32.0, 30.0);
+    style.spacing.window_margin = Margin::same(14.0);
+    style.spacing.menu_margin = Margin::same(8.0);
+    style.spacing.indent = 16.0;
+    style.spacing.slider_width = 140.0;
+    style.spacing.combo_width = 120.0;
+    style.spacing.text_edit_width = 150.0;
+    style.spacing.icon_width = 16.0;
+    style.spacing.icon_width_inner = 9.0;
+    style.spacing.icon_spacing = 6.0;
+    style.animation_time = 0.12;
+
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::new(21.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        ),
+        (
+            TextStyle::Button,
+            FontId::new(14.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(12.0, FontFamily::Proportional),
+        ),
+    ]
+    .into();
+
+    ctx.set_style(style);
+}
+
+/// Título de sección con una pequeña barra de acento a la izquierda.
+fn encabezado(ui: &mut egui::Ui, texto: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 17.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 1.5, ACENTO);
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(texto).size(19.0).strong().color(TEXTO));
+    });
+    ui.add_space(2.0);
+}
+
+/// Subencabezado suave para agrupar controles dentro de una sección.
+fn subencabezado(ui: &mut egui::Ui, texto: &str) {
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(texto)
+            .size(13.0)
+            .strong()
+            .color(TEXTO_SUAVE),
+    );
+}
+
+/// Botón de acción principal (Guardar, etc.).
+fn boton_primario(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(texto).color(ACENTO_TEXTO).strong())
+            .fill(ACENTO)
+            .stroke(egui::Stroke::NONE),
+    )
+}
+
+/// Botón con forma de pestaña o de opción seleccionable.
+fn boton_pestana(ui: &mut egui::Ui, activo: bool, texto: &str) -> egui::Response {
+    let boton = if activo {
+        egui::Button::new(egui::RichText::new(texto).color(ACENTO_TEXTO).strong())
+            .fill(ACENTO)
+            .stroke(egui::Stroke::NONE)
+    } else {
+        egui::Button::new(egui::RichText::new(texto).color(TEXTO_SUAVE))
+    };
+    ui.add(
+        boton
+            .rounding(egui::Rounding::same(8.0))
+            .min_size(egui::vec2(0.0, 30.0)),
+    )
+}
+
 struct UiApp {
     state: Arc<Mutex<SharedState>>,
     show_color_picker: bool,
@@ -1440,32 +1642,20 @@ impl eframe::App for UiApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(self.tab == 0, self.tx().lienzo)
-                    .clicked()
-                {
-                    self.tab = 0;
-                }
-                if ui
-                    .selectable_label(self.tab == 1, self.tx().forma)
-                    .clicked()
-                {
-                    self.tab = 1;
-                }
-                if ui
-                    .selectable_label(self.tab == 2, self.tx().avanzado)
-                    .clicked()
-                {
-                    self.tab = 2;
-                }
-                if ui
-                    .selectable_label(self.tab == 3, self.tx().proyecto)
-                    .clicked()
-                {
-                    self.tab = 3;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let pestanas = [
+                    (0, self.tx().lienzo),
+                    (1, self.tx().forma),
+                    (2, self.tx().avanzado),
+                    (3, self.tx().proyecto),
+                ];
+                for (i, texto) in pestanas {
+                    if boton_pestana(ui, self.tab == i, texto).clicked() {
+                        self.tab = i;
+                    }
                 }
             });
-            ui.separator();
+            ui.add_space(4.0);
 
             let state_arc = self.state.clone();
             let mut state = state_arc.lock().unwrap();
@@ -1527,6 +1717,14 @@ impl UiApp {
     }
 
     fn btn_repeat(&mut self, ui: &mut egui::Ui, text: &str) -> bool {
+        // Los botones de − y + son de un solo carácter: no necesitan el mismo
+        // ancho que un botón normal. Así las filas de posición y rotación
+        // caben enteras en la ventana.
+        let compacto = text.chars().count() <= 1;
+        if compacto {
+            ui.spacing_mut().interact_size.x = 26.0;
+            ui.spacing_mut().button_padding.x = 6.0;
+        }
         let btn = ui.add(egui::Button::new(text));
         self.btn_held(ui, &btn)
     }
@@ -1560,7 +1758,10 @@ impl UiApp {
 
     fn ui_lienzo(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(format!("{} {}", self.tx().pintando, state.forma().nombre));
+            ui.label(
+                egui::RichText::new(format!("{} {}", self.tx().pintando, state.forma().nombre))
+                    .color(TEXTO_SUAVE),
+            );
             ui.separator();
 
             let a = state.forma_activa;
@@ -1573,10 +1774,12 @@ impl UiApp {
                 | FormaTipo::PirCuadrada
                 | FormaTipo::Cilindro
                 | FormaTipo::Cono => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().button_padding.x = 7.0;
                         for i in 0..forma.pixeles.len() {
                             let label = format!("{} {}", self.tx().cara, i + 1);
-                            if ui.selectable_label(forma.cara_sel == i, &label).clicked() {
+                            if boton_pestana(ui, forma.cara_sel == i, &label).clicked() {
                                 forma.cara_sel = i;
                                 state.dirty = true;
                             }
@@ -1584,7 +1787,7 @@ impl UiApp {
                     });
                 }
                 FormaTipo::Esfera => {
-                    ui.label("Textura de la esfera (proyección equirrectangular):");
+                    subencabezado(ui, "Textura de la esfera (proyección equirrectangular):");
                 }
                 _ => {}
             }
@@ -1594,10 +1797,14 @@ impl UiApp {
             let tex_size = state.tex_size;
             let target = 280.0f32;
             let celda = (target / tex_size as f32).clamp(10.0, 35.0);
-            let (resp, painter) = ui.allocate_painter(
-                egui::Vec2::new(tex_size as f32 * celda, tex_size as f32 * celda),
-                egui::Sense::click_and_drag(),
-            );
+            let lado = tex_size as f32 * celda;
+            // Centrado: deja el mismo aire a los dos lados del lienzo.
+            let (resp, painter) = ui
+                .horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - lado) * 0.5).max(0.0));
+                    ui.allocate_painter(egui::Vec2::new(lado, lado), egui::Sense::click_and_drag())
+                })
+                .inner;
             let pixeles = &state.formas[a].pixeles[state.formas[a]
                 .cara_sel
                 .min(state.formas[a].pixeles.len() - 1)];
@@ -1789,20 +1996,15 @@ impl UiApp {
 
     fn ui_forma_tab(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         ui.horizontal(|ui| {
-            if ui
-                .selectable_label(self.subtab == 0, self.tx().basico)
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if boton_pestana(ui, self.subtab == 0, self.tx().basico).clicked() {
                 self.subtab = 0;
             }
-            if ui
-                .selectable_label(self.subtab == 1, self.tx().agrupaciones)
-                .clicked()
-            {
+            if boton_pestana(ui, self.subtab == 1, self.tx().agrupaciones).clicked() {
                 self.subtab = 1;
             }
         });
-        ui.separator();
+        ui.add_space(4.0);
         match self.subtab {
             0 => self.ui_forma(ui, state),
             1 => self.ui_grupos(ui, state),
@@ -1813,7 +2015,7 @@ impl UiApp {
     fn ui_forma(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         ui.spacing_mut().interact_size.y = 28.0;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(self.tx().formas);
+            encabezado(ui, self.tx().formas);
             ui.separator();
 
             let mut borrar: Option<usize> = None;
@@ -1908,7 +2110,7 @@ impl UiApp {
             });
 
             ui.separator();
-            ui.heading(self.tx().forma_activa);
+            encabezado(ui, self.tx().forma_activa);
             ui.separator();
 
             if state.formas.is_empty() {
@@ -1955,7 +2157,7 @@ impl UiApp {
             ui.separator();
 
             // Posición
-            ui.label(self.tx().posicion);
+            subencabezado(ui, self.tx().posicion);
             ui.horizontal(|ui| {
                 let change = |v: &mut f32, delta: f32| {
                     *v = ((*v + delta) * 10.0).round() / 10.0;
@@ -2001,7 +2203,7 @@ impl UiApp {
             ui.separator();
 
             // Rotación (grados en UI, radianes internos)
-            ui.label(self.tx().rotacion);
+            subencabezado(ui, self.tx().rotacion);
             let mut rot_deg = [
                 forma.rotacion[0].to_degrees(),
                 forma.rotacion[1].to_degrees(),
@@ -2120,7 +2322,7 @@ impl UiApp {
             }
 
             ui.separator();
-            ui.label(tx.material);
+            subencabezado(ui, tx.material);
             let mat_old = forma.material;
             ui.horizontal(|ui| {
                 for (tipo, texto) in [
@@ -2129,7 +2331,7 @@ impl UiApp {
                     (MaterialTipo::Mate, tx.mat_mate),
                     (MaterialTipo::Espejo, tx.mat_espejo),
                 ] {
-                    if ui.selectable_label(forma.material == tipo, texto).clicked() {
+                    if boton_pestana(ui, forma.material == tipo, texto).clicked() {
                         forma.material = tipo;
                     }
                 }
@@ -2139,7 +2341,7 @@ impl UiApp {
                 state.dirty = true;
             }
 
-            ui.label(self.tx().transparencia);
+            subencabezado(ui, self.tx().transparencia);
             if ui
                 .add(egui::Slider::new(&mut forma.transparencia, 0.0..=1.0).show_value(true))
                 .changed()
@@ -2157,7 +2359,7 @@ impl UiApp {
 
     fn ui_grupos(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(self.tx().agrupaciones);
+            encabezado(ui, self.tx().agrupaciones);
             ui.separator();
 
             // Lista de grupos
@@ -2192,7 +2394,7 @@ impl UiApp {
             self.grupo_activo = g;
             let grupo = &mut state.grupos[g];
 
-            ui.heading(&grupo.nombre);
+            encabezado(ui, &grupo.nombre);
             ui.label(self.tx().nombre);
             ui.text_edit_singleline(&mut grupo.nombre);
 
@@ -2200,7 +2402,7 @@ impl UiApp {
             ui.label(self.tx().bloquear_direccion);
 
             // Posición del grupo
-            ui.label(self.tx().posicion);
+            subencabezado(ui, self.tx().posicion);
             ui.horizontal(|ui| {
                 let change = |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
                 ui.label(self.tx().x);
@@ -2244,7 +2446,7 @@ impl UiApp {
             ui.separator();
 
             // Rotación del grupo (grados)
-            ui.label(self.tx().rotacion);
+            subencabezado(ui, self.tx().rotacion);
             let mut rot_deg = [
                 grupo.rotacion[0].to_degrees(),
                 grupo.rotacion[1].to_degrees(),
@@ -2307,7 +2509,7 @@ impl UiApp {
             ui.separator();
 
             // Escala del grupo
-            ui.label(self.tx().escala);
+            subencabezado(ui, self.tx().escala);
             let old_escala = grupo.escala;
             ui.horizontal(|ui| {
                 let change = |v: &mut f32, delta: f32| {
@@ -2399,15 +2601,19 @@ impl UiApp {
 
     fn ui_avanzado(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(self.tx().lienzo);
+            encabezado(ui, self.tx().lienzo);
             ui.separator();
 
-            ui.label(self.tx().tam_lienzo);
+            subencabezado(ui, self.tx().tam_lienzo);
             let old_size = state.tex_size;
             let opciones = [8usize, 16, 32];
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for &op in &opciones {
-                    ui.radio_value(&mut state.tex_size, op, format!("{}×{}", op, op));
+                    let texto = format!("{}×{}", op, op);
+                    if boton_pestana(ui, state.tex_size == op, &texto).clicked() {
+                        state.tex_size = op;
+                    }
                 }
             });
             if state.tex_size != old_size {
@@ -2420,19 +2626,23 @@ impl UiApp {
 
             ui.separator();
 
-            ui.label(self.tx().colores_paleta);
+            subencabezado(ui, self.tx().colores_paleta);
             let mut edit_idx = None;
             ui.horizontal(|ui| {
                 for (i, &c) in state.paleta.iter().enumerate() {
                     let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
-                    let (id, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
+                    let (id, rect) = ui.allocate_space(egui::vec2(28.0, 28.0));
                     let resp = ui.interact(rect, id, egui::Sense::click());
-                    ui.painter().rect_filled(rect, 2.0, color);
-                    ui.painter().rect_stroke(
-                        rect,
-                        2.0,
-                        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
-                    );
+                    let editando = self.editing_paleta == Some(i);
+                    ui.painter().rect_filled(rect, 6.0, color);
+                    let borde = if editando {
+                        egui::Stroke::new(2.0, ACENTO)
+                    } else if resp.hovered() {
+                        egui::Stroke::new(1.5, TEXTO_SUAVE)
+                    } else {
+                        egui::Stroke::new(1.0, BORDE)
+                    };
+                    ui.painter().rect_stroke(rect, 6.0, borde);
                     if resp.clicked() {
                         edit_idx = Some(i);
                     }
@@ -2469,17 +2679,21 @@ impl UiApp {
 
             ui.separator();
 
-            ui.label(self.tx().color_relleno);
+            subencabezado(ui, self.tx().color_relleno);
             let mut c32 = egui::Color32::from_rgb(
                 state.fill_color[0],
                 state.fill_color[1],
                 state.fill_color[2],
             );
-            let (id, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
+            let (id, rect) = ui.allocate_space(egui::vec2(34.0, 30.0));
             let resp = ui.interact(rect, id, egui::Sense::click());
-            ui.painter().rect_filled(rect, 2.0, c32);
-            ui.painter()
-                .rect_stroke(rect, 2.0, egui::Stroke::new(1.0, egui::Color32::DARK_GRAY));
+            ui.painter().rect_filled(rect, 6.0, c32);
+            let borde = if resp.hovered() {
+                egui::Stroke::new(1.5, TEXTO_SUAVE)
+            } else {
+                egui::Stroke::new(1.0, BORDE)
+            };
+            ui.painter().rect_stroke(rect, 6.0, borde);
             if resp.clicked() {
                 self.show_fill_picker = true;
             }
@@ -2505,24 +2719,16 @@ impl UiApp {
             }
 
             ui.separator();
-            ui.label(self.tx().idioma);
+            subencabezado(ui, self.tx().idioma);
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(self.lang == Lang::Es, "Español")
-                    .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if boton_pestana(ui, self.lang == Lang::Es, "Español").clicked() {
                     self.lang = Lang::Es;
                 }
-                if ui
-                    .selectable_label(self.lang == Lang::En, "English")
-                    .clicked()
-                {
+                if boton_pestana(ui, self.lang == Lang::En, "English").clicked() {
                     self.lang = Lang::En;
                 }
-                if ui
-                    .selectable_label(self.lang == Lang::Fr, "Français")
-                    .clicked()
-                {
+                if boton_pestana(ui, self.lang == Lang::Fr, "Français").clicked() {
                     self.lang = Lang::Fr;
                 }
             });
@@ -2531,7 +2737,7 @@ impl UiApp {
 
     fn ui_proyecto(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(self.tx().proyecto);
+            encabezado(ui, self.tx().proyecto);
             ui.separator();
 
             ui.horizontal(|ui| {
@@ -2539,8 +2745,8 @@ impl UiApp {
                 ui.text_edit_singleline(&mut state.project_name);
             });
 
-            ui.horizontal(|ui| {
-                if ui.button(self.tx().guardar).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if boton_primario(ui, self.tx().guardar).clicked() {
                     self.abrir_dialogo(ModoDialogo::Guardar, state);
                 }
                 if ui.button(self.tx().guardar_cambios).clicked() {
@@ -2561,18 +2767,19 @@ impl UiApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(self.tx().autoguardado);
-                if ui.selectable_label(self.autosave_activo, "ON").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if boton_pestana(ui, self.autosave_activo, "ON").clicked() {
                     self.autosave_activo = true;
                     self.autosave_pend = false;
                 }
-                if ui.selectable_label(!self.autosave_activo, "OFF").clicked() {
+                if boton_pestana(ui, !self.autosave_activo, "OFF").clicked() {
                     self.autosave_activo = false;
                     self.autosave_pend = false;
                 }
             });
 
             ui.separator();
-            ui.label(self.tx().proyectos_guardados);
+            subencabezado(ui, self.tx().proyectos_guardados);
             let proyectos = self.proyectos.clone();
             if proyectos.is_empty() {
                 ui.label(self.tx().ninguno);
@@ -2608,7 +2815,7 @@ impl UiApp {
             }
 
             ui.separator();
-            ui.heading(self.tx().papelera);
+            encabezado(ui, self.tx().papelera);
             // Lo que ya cumplió 48 h desaparece de la vista aunque la app
             // lleve horas abierta.
             state.limpiar_papelera();
