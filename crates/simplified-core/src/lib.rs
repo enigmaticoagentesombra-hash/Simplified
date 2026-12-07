@@ -192,7 +192,7 @@ pub fn crear_pixeles(color: &[u8; 4], tex_size: usize, count: usize) -> Vec<Vec<
     (0..count)
         .map(|_| {
             let mut p = vec![0u8; tex_size * tex_size * 4];
-            for px in p.chunks_exact_mut(4) {
+            for px in p.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(color);
             }
             p
@@ -618,7 +618,7 @@ mod tests {
                     assert!((l - 1.0).abs() < 1e-4, "{tag}: normal no unitaria {l}");
                 }
                 let indices = &m.indices;
-                for tri in indices.chunks_exact(3) {
+                for tri in indices.as_chunks::<3>().0 {
                     let (a, b, c) = (
                         m.pos[tri[0] as usize],
                         m.pos[tri[1] as usize],
@@ -647,8 +647,8 @@ mod tests {
         assert_eq!(pixeles.len(), 3);
         for cara in &pixeles {
             assert_eq!(cara.len(), 4 * 4 * 4);
-            for px in cara.chunks_exact(4) {
-                assert_eq!(px, [10, 20, 30, 255]);
+            for px in cara.as_chunks::<4>().0 {
+                assert_eq!(*px, [10, 20, 30, 255]);
             }
         }
     }

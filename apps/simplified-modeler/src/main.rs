@@ -1136,7 +1136,7 @@ fn configurar_estilo(ctx: &egui::Context) {
     visuals.extreme_bg_color = ENTRADA;
     visuals.faint_bg_color = SUPERFICIE;
     visuals.code_bg_color = ENTRADA;
-    visuals.window_stroke = Stroke::new(1.0, BORDE);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDE);
     visuals.window_rounding = Rounding::same(12.0);
     visuals.menu_rounding = Rounding::same(8.0);
     visuals.window_shadow = Shadow {
@@ -1152,7 +1152,7 @@ fn configurar_estilo(ctx: &egui::Context) {
         color: egui::Color32::from_black_alpha(120),
     };
     visuals.selection.bg_fill = ACENTO;
-    visuals.selection.stroke = Stroke::new(1.0, ACENTO_TEXTO);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACENTO_TEXTO);
     visuals.hyperlink_color = ACENTO;
     visuals.warn_fg_color = AVISO;
     visuals.error_fg_color = PELIGRO;
@@ -1166,33 +1166,33 @@ fn configurar_estilo(ctx: &egui::Context) {
     visuals.widgets.noninteractive = WidgetVisuals {
         bg_fill: SUPERFICIE,
         weak_bg_fill: SUPERFICIE,
-        bg_stroke: Stroke::new(1.0, BORDE),
+        bg_stroke: Stroke::new(1.0_f32, BORDE),
         rounding: radio,
-        fg_stroke: Stroke::new(1.0, TEXTO),
+        fg_stroke: Stroke::new(1.0_f32, TEXTO),
         expansion: 0.0,
     };
     visuals.widgets.inactive = WidgetVisuals {
         bg_fill: SUPERFICIE,
         weak_bg_fill: SUPERFICIE,
-        bg_stroke: Stroke::new(1.0, BORDE),
+        bg_stroke: Stroke::new(1.0_f32, BORDE),
         rounding: radio,
-        fg_stroke: Stroke::new(1.0, TEXTO),
+        fg_stroke: Stroke::new(1.0_f32, TEXTO),
         expansion: 0.0,
     };
     visuals.widgets.hovered = WidgetVisuals {
         bg_fill: SUPERFICIE_ALT,
         weak_bg_fill: SUPERFICIE_ALT,
-        bg_stroke: Stroke::new(1.0, ACENTO_OSCURO),
+        bg_stroke: Stroke::new(1.0_f32, ACENTO_OSCURO),
         rounding: radio,
-        fg_stroke: Stroke::new(1.0, egui::Color32::WHITE),
+        fg_stroke: Stroke::new(1.0_f32, egui::Color32::WHITE),
         expansion: 0.0,
     };
     visuals.widgets.active = WidgetVisuals {
         bg_fill: ACENTO_OSCURO,
         weak_bg_fill: ACENTO_OSCURO,
-        bg_stroke: Stroke::new(1.0, ACENTO),
+        bg_stroke: Stroke::new(1.0_f32, ACENTO),
         rounding: radio,
-        fg_stroke: Stroke::new(1.0, egui::Color32::WHITE),
+        fg_stroke: Stroke::new(1.0_f32, egui::Color32::WHITE),
         expansion: 0.0,
     };
     visuals.widgets.open = visuals.widgets.active;
@@ -2198,7 +2198,11 @@ impl UiApp {
                             egui::Rect::from_min_max(min, egui::pos2(min.x + celda, min.y + celda));
                         let c = egui::Color32::from_rgb(pixeles[i], pixeles[i + 1], pixeles[i + 2]);
                         painter.rect_filled(rect, 0.0, c);
-                        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::GRAY));
+                        painter.rect_stroke(
+                            rect,
+                            0.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::GRAY),
+                        );
                     }
                 }
 
@@ -2220,7 +2224,7 @@ impl UiApp {
                             painter.circle_stroke(
                                 center,
                                 r,
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                             );
                         }
 
@@ -2269,7 +2273,7 @@ impl UiApp {
                         ui.painter().rect_stroke(
                             rect,
                             2.0,
-                            egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                            egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY),
                         );
                         if resp.clicked() {
                             state.color = c;
@@ -2323,7 +2327,7 @@ impl UiApp {
                             ui.painter().rect_stroke(
                                 rect,
                                 2.0,
-                                egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                                egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY),
                             );
                             if resp.clicked() {
                                 state.color = c;
@@ -2350,7 +2354,7 @@ impl UiApp {
                         let cs = state.formas[a]
                             .cara_sel
                             .min(state.formas[a].pixeles.len() - 1);
-                        for px in state.formas[a].pixeles[cs].chunks_exact_mut(4) {
+                        for px in state.formas[a].pixeles[cs].as_chunks_mut::<4>().0 {
                             px.copy_from_slice(&c);
                         }
                         state.marcar_pixeles();
@@ -2361,7 +2365,7 @@ impl UiApp {
                     {
                         let c = state.color;
                         for cara in state.formas[a].pixeles.iter_mut() {
-                            for px in cara.chunks_exact_mut(4) {
+                            for px in cara.as_chunks_mut::<4>().0 {
                                 px.copy_from_slice(&c);
                             }
                         }
@@ -2792,10 +2796,10 @@ impl UiApp {
 
                 // Lista de grupos
                 let mut borrar: Option<usize> = None;
-                for i in 0..state.grupos.len() {
+                for (i, grupo) in state.grupos.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(self.grupo_activo == i, &state.grupos[i].nombre)
+                            .selectable_label(self.grupo_activo == i, &grupo.nombre)
                             .clicked()
                         {
                             self.grupo_activo = i;
@@ -3447,7 +3451,7 @@ impl UiApp {
         let ajustar = |v: f32| -> f32 { (v / paso).round() * paso };
 
         painter.rect_filled(rect, 6.0, ENTRADA);
-        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, BORDE));
+        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, BORDE));
 
         // Cuadrícula. Se dibuja como máximo una línea cada `vista/16` para que
         // no se convierta en una mancha cuando el ajuste es muy fino. Las
@@ -3462,7 +3466,7 @@ impl UiApp {
             let x = a_pantalla([t, 0.0]).x;
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
             );
         }
         let desde_y = ((centro[1] - vista) / rejilla).ceil() as i32;
@@ -3473,7 +3477,7 @@ impl UiApp {
             let y = a_pantalla([0.0, t]).y;
             painter.line_segment(
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
             );
         }
 
@@ -3554,14 +3558,14 @@ impl UiApp {
             }
             painter.line_segment(
                 [a_pantalla(puntos[i]), a_pantalla(puntos[j])],
-                egui::Stroke::new(2.0, ACENTO),
+                egui::Stroke::new(2.0_f32, ACENTO),
             );
         }
         // Pista del lado que falta por cerrar.
         if es_borrador && !cerrado && n >= 3 {
             painter.line_segment(
                 [a_pantalla(puntos[n - 1]), a_pantalla(puntos[0])],
-                egui::Stroke::new(1.0, TEXTO_SUAVE),
+                egui::Stroke::new(1.0_f32, TEXTO_SUAVE),
             );
         }
 
@@ -3579,7 +3583,7 @@ impl UiApp {
                 ACENTO
             };
             painter.circle_filled(s, radio, relleno);
-            painter.circle_stroke(s, radio, egui::Stroke::new(1.5, ENTRADA));
+            painter.circle_stroke(s, radio, egui::Stroke::new(1.5_f32, ENTRADA));
         }
 
         // Punto fantasma bajo el cursor para ver dónde caerá el vértice.
@@ -3589,7 +3593,7 @@ impl UiApp {
         {
             let w = del_raton(pos);
             let p = [ajustar(w[0]), ajustar(w[1])];
-            painter.circle_stroke(a_pantalla(p), 4.0, egui::Stroke::new(1.0, TEXTO_SUAVE));
+            painter.circle_stroke(a_pantalla(p), 4.0, egui::Stroke::new(1.0_f32, TEXTO_SUAVE));
         }
 
         acciones
@@ -3634,11 +3638,11 @@ impl UiApp {
                         let editando = self.editing_paleta == Some(i);
                         ui.painter().rect_filled(rect, 6.0, color);
                         let borde = if editando {
-                            egui::Stroke::new(2.0, ACENTO)
+                            egui::Stroke::new(2.0_f32, ACENTO)
                         } else if resp.hovered() {
-                            egui::Stroke::new(1.5, TEXTO_SUAVE)
+                            egui::Stroke::new(1.5_f32, TEXTO_SUAVE)
                         } else {
-                            egui::Stroke::new(1.0, BORDE)
+                            egui::Stroke::new(1.0_f32, BORDE)
                         };
                         ui.painter().rect_stroke(rect, 6.0, borde);
                         if resp.clicked() {
@@ -3687,9 +3691,9 @@ impl UiApp {
                 let resp = ui.interact(rect, id, egui::Sense::click());
                 ui.painter().rect_filled(rect, 6.0, c32);
                 let borde = if resp.hovered() {
-                    egui::Stroke::new(1.5, TEXTO_SUAVE)
+                    egui::Stroke::new(1.5_f32, TEXTO_SUAVE)
                 } else {
-                    egui::Stroke::new(1.0, BORDE)
+                    egui::Stroke::new(1.0_f32, BORDE)
                 };
                 ui.painter().rect_stroke(rect, 6.0, borde);
                 if resp.clicked() {

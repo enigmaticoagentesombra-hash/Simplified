@@ -679,7 +679,7 @@ mod tests {
                 "{etiqueta}: uv fuera de [0,1] {uv:?}"
             );
         }
-        for tri in m.indices.chunks_exact(3) {
+        for tri in m.indices.as_chunks::<3>().0 {
             let [a, b, c] = [
                 m.pos[tri[0] as usize],
                 m.pos[tri[1] as usize],

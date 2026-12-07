@@ -8,7 +8,9 @@ Hecho en Rust con `egui`/`eframe` y OpenGL (`glow`).
 
 ## Requisitos
 
-- Rust **stable** (edición 2024; se recomienda 1.85 o superior).
+- Rust **1.88 o superior** (edición 2024). El archivo `rust-toolchain.toml`
+  fija la versión **1.100.1**; si usas `rustup`, se instala sola al entrar en la
+  carpeta del proyecto.
 - Un controlador de **OpenGL 3.3** o superior.
 - En Linux, las bibliotecas de ventana y OpenGL. En Ubuntu/Debian:
 

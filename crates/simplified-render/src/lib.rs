@@ -271,7 +271,7 @@ impl MallaCruda {
 fn lineas_de_triangulos(indices: &[u32]) -> Vec<u32> {
     let mut vistas = HashSet::new();
     let mut lineas = Vec::new();
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let clave = (a.min(b), a.max(b));
             if vistas.insert(clave) {
