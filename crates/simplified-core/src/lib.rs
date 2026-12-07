@@ -16,8 +16,10 @@
 //! obtener sus mallas y redimensionar sus texturas.
 
 use serde::{Deserialize, Serialize};
+pub use simplified_geometry::{ErrorContorno, contorno_valido, normalizar_contorno};
 use simplified_geometry::{
-    MallaDatos, malla_capsula, malla_esfera, malla_plano, mallas_cilindro, mallas_cono,
+    MallaDatos, centro_contorno, malla_capsula, malla_esfera, malla_plano, mallas_cilindro,
+    mallas_cono, mallas_poligono,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,10 +33,28 @@ pub enum FormaTipo {
     Cono,
     Capsula,
     Plano,
+    /// Silueta 2D dibujada por el usuario y extruida en Z.
+    Poligono,
 }
 
 fn exportar_como_grupo_por_defecto() -> bool {
     true
+}
+
+fn profundidad_poligono_por_defecto() -> f32 {
+    1.0
+}
+
+fn escala_poligono_por_defecto() -> f32 {
+    1.0
+}
+
+/// Cuadrado de 1×1 que se usa como punto de partida de un polígono.
+///
+/// Sirve para que `FormaData::new(Poligono, ...)` siempre tenga una silueta
+/// válida; la interfaz lo reemplaza por el contorno que dibuje el usuario.
+pub fn contorno_cuadrado_por_defecto() -> Vec<[f32; 2]> {
+    vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -150,7 +170,8 @@ pub fn default_shape_data(tipo: FormaTipo) -> (Vec<[f32; 3]>, Vec<Vec<usize>>) {
         | FormaTipo::Cilindro
         | FormaTipo::Cono
         | FormaTipo::Capsula
-        | FormaTipo::Plano => (vec![], vec![]),
+        | FormaTipo::Plano
+        | FormaTipo::Poligono => (vec![], vec![]),
     }
 }
 
@@ -160,7 +181,10 @@ pub fn face_count(tipo: FormaTipo) -> usize {
         FormaTipo::Cono => 5,
         FormaTipo::Esfera | FormaTipo::Capsula | FormaTipo::Plano => 1,
         FormaTipo::PirCuadrada => 5,
-        _ => 6,
+        // El cuadrado por defecto tiene 4 aristas: 2 tapas + 4 lados. Para un
+        // polígono de verdad manda `FormaData::num_caras()`.
+        FormaTipo::Poligono => 6,
+        FormaTipo::Cubo | FormaTipo::Cuboide => 6,
     }
 }
 
@@ -201,6 +225,18 @@ pub fn mallas_forma(forma: &FormaData) -> Option<Vec<MallaDatos>> {
             forma.cono_alto,
             forma.segmentos,
         )),
+        FormaTipo::Poligono => {
+            // La escala se aplica al generar la malla, no al contorno guardado:
+            // así el usuario puede agrandarlo o encogerlo sin deformar los
+            // puntos base que se editan en el lienzo 2D.
+            let escala = forma.poligono_escala.clamp(0.01, 100.0);
+            let puntos: Vec<[f32; 2]> = forma
+                .poligono_puntos
+                .iter()
+                .map(|p| [p[0] * escala, p[1] * escala])
+                .collect();
+            mallas_poligono(&puntos, forma.poligono_profundidad).ok()
+        }
         _ => malla_forma(forma).map(|m| vec![m]),
     }
 }
@@ -226,6 +262,15 @@ pub struct FormaData {
     pub plano_ancho: f32,
     pub plano_alto: f32,
     pub pyramid_scale: f32,
+    /// Contorno 2D del polígono, en el plano X/Y y en coordenadas locales.
+    #[serde(default)]
+    pub poligono_puntos: Vec<[f32; 2]>,
+    /// Grosor de la extrusión en Z, repartido simétrico alrededor del plano.
+    #[serde(default = "profundidad_poligono_por_defecto")]
+    pub poligono_profundidad: f32,
+    /// Multiplicador uniforme del contorno. 1.0 deja el polígono como se dibujó.
+    #[serde(default = "escala_poligono_por_defecto")]
+    pub poligono_escala: f32,
     pub shape_vertices: Vec<[f32; 3]>,
     pub shape_faces: Vec<Vec<usize>>,
     pub cara_sel: usize,
@@ -272,6 +317,13 @@ impl FormaData {
             plano_ancho: 2.0,
             plano_alto: 2.0,
             pyramid_scale: 1.0,
+            poligono_puntos: if tipo == FormaTipo::Poligono {
+                contorno_cuadrado_por_defecto()
+            } else {
+                Vec::new()
+            },
+            poligono_profundidad: 1.0,
+            poligono_escala: 1.0,
             shape_vertices,
             shape_faces,
             cara_sel: 0,
@@ -328,8 +380,72 @@ impl FormaData {
             | FormaTipo::Cilindro
             | FormaTipo::Cono
             | FormaTipo::Capsula
-            | FormaTipo::Plano => {}
+            | FormaTipo::Plano
+            | FormaTipo::Poligono => {}
         }
+    }
+
+    /// Cantidad de caras pintables.
+    ///
+    /// En un polígono depende del contorno: tapa frontal + tapa trasera + un
+    /// lado por cada arista. En el resto de formas es un número fijo.
+    pub fn num_caras(&self) -> usize {
+        if self.tipo == FormaTipo::Poligono {
+            2 + self.poligono_puntos.len()
+        } else {
+            face_count(self.tipo)
+        }
+    }
+
+    /// Ajusta las texturas cuando cambia el contorno de un polígono.
+    ///
+    /// Conserva las caras que ya existían, añade grises para las nuevas y
+    /// recorta las que sobran. Así cambiar un vértice no borra lo pintado.
+    pub fn refrescar_poligono(&mut self, tex_size: usize) {
+        if self.tipo != FormaTipo::Poligono {
+            return;
+        }
+        let caras = self.num_caras().max(1);
+        if self.pixeles.len() < caras {
+            let faltan = caras - self.pixeles.len();
+            self.pixeles
+                .extend(crear_pixeles(&[128, 128, 128, 255], tex_size, faltan));
+        } else {
+            self.pixeles.truncate(caras);
+        }
+        self.cara_sel = self.cara_sel.min(self.pixeles.len().saturating_sub(1));
+    }
+
+    /// Crea un polígono a partir de un contorno ya dibujado.
+    ///
+    /// El contorno se limpia y se deja en sentido antihorario. La posición de
+    /// la forma no se toca: la interfaz decide dónde colocarla.
+    pub fn nuevo_poligono(
+        puntos: Vec<[f32; 2]>,
+        profundidad: f32,
+        tex_size: usize,
+        nombre: String,
+    ) -> Self {
+        let mut forma = Self::new(FormaTipo::Poligono, tex_size, nombre);
+        forma.poligono_puntos = normalizar_contorno(&puntos);
+        forma.poligono_profundidad = profundidad;
+        forma.refrescar_poligono(tex_size);
+        forma
+    }
+
+    /// Separa un contorno de su centro.
+    ///
+    /// Devuelve `(puntos_relativos, centro)`. Guardando los puntos relativos y
+    /// usando el centro como posición, el objeto queda donde el usuario lo
+    /// dibujó pero gira sobre su propio centro, no sobre el origen del mundo.
+    pub fn contorno_centrado(puntos: &[[f32; 2]]) -> (Vec<[f32; 2]>, [f32; 2]) {
+        let limpio = normalizar_contorno(puntos);
+        let centro = centro_contorno(&limpio);
+        let relativos = limpio
+            .iter()
+            .map(|p| [p[0] - centro[0], p[1] - centro[1]])
+            .collect();
+        (relativos, centro)
     }
 }
 
@@ -484,6 +600,7 @@ mod tests {
             FormaTipo::Cono,
             FormaTipo::Capsula,
             FormaTipo::Plano,
+            FormaTipo::Poligono,
         ] {
             let f = FormaData::new(tipo, 8, "x".into());
             let mallas = mallas_forma(&f).expect("malla");
@@ -564,6 +681,72 @@ mod tests {
         f.actualizar_vertices();
         assert_eq!(f.shape_vertices[0], [-1.0, -1.0, 1.0]);
         assert_eq!(f.shape_vertices[6], [1.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn el_poligono_ajusta_sus_caras_al_contorno() {
+        let mut f = FormaData::new(FormaTipo::Poligono, 8, "polígono".into());
+        assert_eq!(f.poligono_puntos.len(), 4);
+        assert_eq!(f.num_caras(), 6);
+        assert_eq!(f.pixeles.len(), 6);
+
+        // Una L de 6 vértices tiene 2 tapas + 6 lados = 8 caras.
+        f.poligono_puntos = vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ];
+        f.refrescar_poligono(8);
+        assert_eq!(f.num_caras(), 8);
+        assert_eq!(f.pixeles.len(), 8);
+
+        // Al volver a un cuadrado sobran texturas y se recortan.
+        f.poligono_puntos = contorno_cuadrado_por_defecto();
+        f.refrescar_poligono(8);
+        assert_eq!(f.pixeles.len(), 6);
+        assert!(f.cara_sel < f.pixeles.len());
+    }
+
+    #[test]
+    fn la_escala_del_poligono_agranda_la_malla() {
+        let mut f = FormaData::new(FormaTipo::Poligono, 8, "polígono".into());
+        f.poligono_escala = 2.0;
+        let mallas = mallas_forma(&f).expect("malla del polígono");
+        let max_x = mallas[0]
+            .pos
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_x - 1.0).abs() < 1e-6, "el cuadrado 1×1 pasa a 2×2");
+        // El contorno guardado no se toca: la escala es solo de dibujo.
+        assert_eq!(
+            f.poligono_puntos,
+            contorno_cuadrado_por_defecto(),
+            "los puntos base se conservan"
+        );
+    }
+
+    #[test]
+    fn el_poligono_conserva_lo_pintado_al_agregar_una_cara() {
+        let mut f = FormaData::new(FormaTipo::Poligono, 8, "polígono".into());
+        f.pixeles[0][0] = 77;
+        f.poligono_puntos.push([2.0, 0.0]);
+        f.refrescar_poligono(8);
+        assert_eq!(f.pixeles[0][0], 77);
+        assert_eq!(f.pixeles.len(), 7);
+    }
+
+    #[test]
+    fn el_contorno_centrado_deja_el_centro_en_el_origen() {
+        let puntos = vec![[2.0, 3.0], [4.0, 3.0], [4.0, 5.0], [2.0, 5.0]];
+        let (relativos, centro) = FormaData::contorno_centrado(&puntos);
+        assert_eq!(centro, [3.0, 4.0]);
+        let centro_relativo = centro_contorno(&relativos);
+        assert!(centro_relativo[0].abs() < 1e-6);
+        assert!(centro_relativo[1].abs() < 1e-6);
     }
 
     fn forma_en_papelera(eliminada: u64) -> ElementoPapelera {

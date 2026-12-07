@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 3;
+pub const VERSION_PROYECTO: u32 = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -386,7 +386,8 @@ pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, Strin
             | FormaTipo::Cilindro
             | FormaTipo::Cono
             | FormaTipo::Capsula
-            | FormaTipo::Plano => {
+            | FormaTipo::Plano
+            | FormaTipo::Poligono => {
                 let mallas = mallas_forma(forma).ok_or_else(|| "forma sin malla".to_string())?;
                 for (i, malla) in mallas.iter().enumerate() {
                     let nombre_mtl = if mallas.len() > 1 {
@@ -684,6 +685,9 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
             }
         }
     }
+    // v4 añadió el contorno y el grosor del polígono; v5, su escala uniforme.
+    // El bucle de campos nuevos de más abajo los rellena con los valores por
+    // defecto de `FormaData::new` (cuadrado de 1×1, grosor 1.0 y escala 1.0).
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -868,6 +872,69 @@ mod tests {
         assert_eq!(data.formas[5].plano_ancho, 3.0);
         assert_eq!(data.formas[5].plano_alto, 1.5);
         assert_eq!(data.tex_size, 8);
+    }
+
+    #[test]
+    fn exporta_poligono_como_una_malla_por_cara() {
+        let mut proyecto = proyecto_de_prueba();
+        let mut poligono = FormaData::nuevo_poligono(
+            vec![
+                [0.0, 0.0],
+                [2.0, 0.0],
+                [2.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 2.0],
+                [0.0, 2.0],
+            ],
+            1.5,
+            8,
+            "Polígono".into(),
+        );
+        poligono.posicion = [1.0, 1.0, 0.0];
+        proyecto.formas.push(poligono);
+        proyecto.forma_activa = 1;
+
+        let path = ruta("poligono.glb");
+        exportar_glb(&proyecto, &path).expect("exportar_glb");
+
+        let root = json_de_glb(&path);
+        let prims = root["meshes"][1]["primitives"].as_array().unwrap();
+        assert_eq!(prims.len(), 8, "2 tapas + 6 lados");
+        for prim in prims {
+            assert!(prim.get("material").is_some());
+        }
+
+        let data = importar_glb(&path).expect("importar_glb");
+        let p = &data.formas[1];
+        assert_eq!(p.tipo, FormaTipo::Poligono);
+        assert_eq!(p.poligono_puntos.len(), 6);
+        assert!((p.poligono_profundidad - 1.5).abs() < 1e-6);
+        assert_eq!(p.pixeles.len(), 8);
+    }
+
+    #[test]
+    fn migra_un_poligono_v3_sin_contorno() {
+        let proyecto = proyecto_de_prueba();
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(3);
+        extras["formas"][0]["tipo"] = serde_json::json!("Poligono");
+        let forma = extras["formas"][0].as_object_mut().unwrap();
+        forma.remove("poligono_puntos");
+        forma.remove("poligono_profundidad");
+
+        let path = ruta("v3_poligono.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v3 debe migrar");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, Some(3));
+        assert_eq!(data.formas[0].tipo, FormaTipo::Poligono);
+        assert_eq!(data.formas[0].poligono_puntos.len(), 4);
+        assert!((data.formas[0].poligono_profundidad - 1.0).abs() < 1e-6);
+        assert!((data.formas[0].poligono_escala - 1.0).abs() < 1e-6);
     }
 
     #[test]

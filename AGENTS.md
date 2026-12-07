@@ -33,7 +33,7 @@ Reglas del workspace:
 - Lo que es ventana, botón o "dónde guardo" se queda en la app; lo que es dato, cálculo o formato irá a un crate.
 
 ## Estado actual
-- 8 tipos de forma: Cubo, Cuboide, Pirámide Cuadrada, Esfera, Cilindro, Cono, Cápsula, Plano (Pirámide Triangular eliminada)
+- 9 tipos de forma: Cubo, Cuboide, Pirámide Cuadrada, Esfera, Cilindro, Cono, Cápsula, Plano y Polígono extruido (Pirámide Triangular eliminada)
 - Múltiples formas independientes en la escena, cada una con su propio nombre, posición y texturas
 - Cada forma tiene caras independientes con textura pintable
 - Resolución de textura variable (8×8, 16×16, 32×32)
@@ -66,7 +66,7 @@ Reglas del workspace:
 - Botón "Limpiar cara" (rellena la cara con el color de relleno) y "Llenar todo" (rellena TODAS las caras con el color seleccionado), ambos deshabilitados si la forma está bloqueada
 
 ## UI - Pestaña Forma
-Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaciones)
+Tiene 3 subpestañas (selectable_labels con `self.subtab`: 0 Formas, 1 Agrupaciones, 2 Extrusión)
 
 ### Subpestaña Básico
 - Lista de todas las formas con nombre y tipo
@@ -87,7 +87,18 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Crear grupo (`crear_grupo`), borrar grupo (`borrar_grupo` reindexa y desagrupa miembros), renombrar
 - Añadir/quitar formas a/de un grupo (`asignar_grupo(forma_idx, Option<usize>)`)
 - Editar posición/rotación/escala del grupo (se aplica a todas sus formas, que se mueven/rotan/escalan juntas)
-- Las subpestañas se renderizan en `ui_forma_tab`; el contenido Básico es `ui_forma` y el de grupos `ui_grupos`
+- Las subpestañas se renderizan en `ui_forma_tab`; el contenido de Formas es `ui_forma`, el de grupos `ui_grupos` y el de extrusión `ui_extrusion`
+
+### Subpestaña Extrusión
+- Convierte una silueta 2D dibujada por el usuario en un sólido con grosor. El contorno vive en el plano **X/Y** (vista frontal) y se extruye en **Z**; el plano X/Z queda para más adelante.
+- Entradas: opción **«Polígono»** al final del menú **+** de Formas, botón centrado **«Crear polígono»** cuando no hay ninguno, y **«Nuevo polígono»** cuando ya existen. En la lista de Formas, cada polígono lleva un botón **✎** que abre su editor.
+- El polígono es un **borrador** (`UiApp::poligono_borrador: Option<BorradorPoligono>`) mientras se dibuja: no entra en `ProjectData` ni en el historial. En la lista de Formas aparece como fila fantasma con la etiqueta «borrador».
+- Lienzo 2D con cuadrícula e imán (`poligono_ajuste`, por defecto 0.25): clic izquierdo añade un vértice; clic en el primero (o botón «Cerrar contorno») cierra; clic derecho borra el último; arrastrar un vértice lo mueve. En el editor de un polígono ya creado se puede seguir añadiendo, borrando y moviendo vértices.
+- El lienzo trabaja en **coordenadas del mundo**: la vista se centra en el polígono al abrirlo (`UiApp::poligono_centro`), pero la cuadrícula y el imán van sobre múltiplos del mundo. Al confirmar no se recentra la vista, así que los vértices y la cuadrícula se quedan exactamente donde estaban.
+- Al confirmar («Listo») se valida el contorno (mínimo 3 puntos, área > 0, sin lados cruzados), se centra en su rectángulo envolvente y se crea `FormaData::nuevo_poligono`. La posición de la forma es ese centro: queda donde se dibujó, pero gira sobre su propio eje. Los puntos se guardan relativos al centro.
+- El grosor (`poligono_profundidad`) se reparte simétrico entre `-grosor/2` y `+grosor/2`. La **escala** (`poligono_escala`, 1.0 por defecto) multiplica el contorno al generar la malla; el editor 2D lo muestra a tamaño real y al guardar lo devuelve a su tamaño base, así que se puede agrandar o encoger sin perder los puntos. Las caras pintables son **2 tapas + un lado por arista = N+2**; `FormaData::num_caras()` y `refrescar_poligono()` ajustan `pixeles` y `cara_sel` al cambiar el contorno sin borrar lo ya pintado.
+- Geometría en `simplified-geometry`: `contorno_valido`, `normalizar_contorno`, `limpiar_contorno`, `centro_contorno`, `triangular_contorno` (ear clipping) y `mallas_poligono` (2 tapas + N lados). Se integra en `mallas_forma`, así que el visor y el GLB funcionan sin rutas especiales.
+- El sólido 3D solo aparece al confirmar; no hay vista previa 3D en vivo mientras se dibuja. Solo lowpoly: sin curvas, redondeos ni chaflanes.
 
 ## UI - Pestaña Avanzado
 - Selector de resolución: 8×8, 16×16, 32×32
@@ -133,8 +144,8 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - Export GLB: si `transparencia>0` se añade `baseColorFactor:[1,1,1,1-transp]` y `alphaMode:"BLEND"` al material
 
 ## Arquitectura
-- `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano
-- `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`), vértices/derivados, pixeles por cara, cara_sel, `material`
+- `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano, Poligono
+- `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`, `poligono_puntos`/`poligono_profundidad`/`poligono_escala`), vértices/derivados, pixeles por cara, cara_sel, `material`. `num_caras()`/`refrescar_poligono()` mantienen las N+2 caras del polígono sincronizadas con su contorno
 - `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, `shape_dirty: bool`, `grupos: Vec<GrupoData>`
 - Grupos: `FormaData.grupo: Option<usize>`; el visor calcula `modelo = grupo * forma` para cada forma, así que los grupos no necesitan nodos propios
 - **Un solo hilo** (el de eframe). El estado va en `Arc<Mutex<SharedState>>` porque el callback de pintado de `egui_glow` necesita `Send + Sync`; el renderer va en `Arc<Mutex<Renderer>>` por el mismo motivo
@@ -142,9 +153,9 @@ Tiene 2 subpestañas (selectable_labels con `self.subtab`: 0 Básico, 1 Agrupaci
 - `Renderer` **no** guarda el `Arc<glow::Context>` (ese tipo no es `Send + Sync`); guarda solo los handles de OpenGL y recibe `&glow::Context` en cada llamada. `UiApp.gl` es una copia solo para pasársela a `sincronizar`/`destruir`
 - Las texturas 3D se voltean verticalmente al subirse a GPU (`voltear_vertical`) para corregir coordenadas Y (UI top-left → OpenGL bottom-left)
 - Al cambiar resolución se redimensionan los píxeles
-- Exportación GLB: `simplified_io::exportar_glb(&ProjectData, &Path)` (antes recibía `SharedState`; la app lo empaqueta con `SharedState::a_proyecto()`). Cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el plano usa `doubleSided: true`
+- Exportación GLB: `simplified_io::exportar_glb(&ProjectData, &Path)` (antes recibía `SharedState`; la app lo empaqueta con `SharedState::a_proyecto()`). Cada forma = un nodo (translation + rotation, cuaternión = `from_euler_angles` de nalgebra); cubo/cuboide/pirámide = un primitive por cara con su material/textura; esfera/cápsula/plano = un primitive por malla; cilindro y cono = un primitive por cara (tapa/base/lados) con su textura; el polígono = un primitive por tapa/lado usando `mallas_forma` (nunca caras de más de 4 vértices); el plano usa `doubleSided: true`
 - Exportación GLB y grupos: si `grupo.exportar_como_grupo` está encendido, cada grupo = un nodo con `translation`/`rotation`/`scale` y `children` = nodos de sus formas; las formas sin grupo cuelgan de la raíz. Si está apagado, no se crea nodo de grupo: `transformar_forma_en_grupo()` hornea la transformación del grupo en cada forma y todas cuelgan de la raíz como objetos separados. Las formas ocultas se exportan visibles porque `oculta` no se persiste: al guardar se llama a `hacer_visible_todo`
-- Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling del visor (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
+- Mallas por procedimiento (`MallaDatos` con pos/uvs/normals/indices): viven en el crate `crates/simplified-geometry` (`malla_esfera`, `malla_capsula`, `malla_plano`, `mallas_cilindro` (6 caras), `mallas_cono` (5 caras), `mallas_poligono` (2 tapas + N lados)); el crate no tiene dependencias y lleva sus propios tests. `default_shape_data`, `face_count`, `crear_pixeles`, `malla_forma` y `mallas_forma` viven en `simplified-core` (dependen de `FormaTipo`/`FormaData`); los polos de esfera y cápsula usan abanicos de triángulos (sin triángulos degenerados); las normales laterales del cono son `[alto/slant, radio/slant]` rotadas; los triángulos quedan con winding hacia afuera (CCW desde fuera) para el backface culling del visor (`push_cuad` usa la diagonal `[a,c,b,c,d,b]`)
 - Orientación de UV vertical consistente: v=0 abajo, v=1 arriba (cilindro/cono/plano/esfera/cápsula); las UV de las tapas/base usan proyección circular `[0.5+0.5cos, 0.5+0.5sin]`
 - El fondo ya no es una sky dome: es un triángulo grande sin VBO (`gl_VertexID`) con un degradado vertical suave (`CIELO_*_SRC`)
 - `GpuMalla::crear` empaqueta cada vértice como `[px,py,pz, nx,ny,nz, u,v]` (8 floats) en un VBO y guarda dos EBO: uno de triángulos y otro de líneas (sin la diagonal de los quads)
@@ -244,7 +255,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - Limitación conocida: las fotos completas ocupan memoria (cada una incluye todos los píxeles); con proyectos muy grandes y 50 pasos puede notarse. Si hiciera falta, se puede bajar el límite o pasar a diferencias por acción más adelante.
 
 ## Versión y migración de proyectos
-- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **3**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
+- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **5**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
 - **Migración antes de convertir**: `importar_glb` no deserializa directamente a `ProjectData`. Primero clona el `extras` como `serde_json::Value` y llama a `migrar_extras`, que trabaja con el JSON en crudo (los nombres de campo pueden haber cambiado), y solo después hace `serde_json::from_value`. Así los errores de campos nuevos no dependen de `#[serde(default)]` disperso por todas las estructuras.
 - **Paso 0 → 1**:
   - Renombra `esfera_segmentos` → `segmentos` (nombre antiguo del mismo dato).
@@ -253,6 +264,8 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
   - Escribe `version_proyecto = 1`.
 - **Paso 1 → 2**: añade `papelera: []` si falta (los proyectos guardados antes de la papelera no la tienen).
 - **Paso 2 → 3**: añade `exportar_como_grupo: true` a cada grupo que no lo tenga (los grupos antiguos se exportaban como nodo padre, así que el valor correcto es `true`).
+- **Paso 3 → 4**: añade `poligono_puntos` (un cuadrado de 1×1) y `poligono_profundidad` (1.0) a las formas que no los tengan. El bucle genérico de campos de `FormaData::new` ya los rellena; el paso queda documentado para que la migración sea explícita.
+- **Paso 4 → 5**: añade `poligono_escala: 1.0` a las formas antiguas. Otra vez lo rellena el bucle genérico con los valores de `FormaData::new`.
 - **Regla para el futuro**: cualquier campo nuevo o renombrado en `ProjectData`, `FormaData` o `GrupoData` debe subir `VERSION_PROYECTO` y añadir su paso en `migrar_extras`. Un archivo con versión mayor que la actual se rechaza con un mensaje claro («se guardó con una versión más nueva… actualiza el programa») en vez de intentar leerlo a medias.
 - **Copia de seguridad**: `importar_glb` marca `ProjectData.migrado_desde` (campo `#[serde(skip)]`, no se guarda) cuando hubo migración. La app lo pasa a `SharedState.migrado_sin_convertir`. La primera vez que se guarde ese proyecto, `guardar_proyecto` llama a `copia_de_seguridad(path)`, que crea `archivo.glb.bak` solo si no existe, y después escribe el archivo nuevo. Así el original queda intacto aunque la migración tenga algún fallo.
 - **Sello de versión al guardar**: `exportar_glb` escribe siempre `extras.version_proyecto = VERSION_PROYECTO`, aunque quien construya el `ProjectData` se olvide de ponerlo. `ruta_copia_de_seguridad` centraliza el nombre `.bak`.
@@ -311,6 +324,17 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Pasos de − / +**: un clic suma exactamente `PASO_POSICION = 0.10`, `PASO_ROTACION = 0.10°` o `PASO_ESCALA = 0.10`. El bug era que `btn_held` compartía `btn_start`/`btn_last` entre todos los botones; los botones no pulsados los reiniciaban cada frame y el pulsado volvía a entrar por la rama de "primer clic", sumando varias veces. Ahora `btn_activo: Option<egui::Id>` identifica el botón que mantiene la pulsación.
 - Tests nuevos: `exportar_grupo_desactivado_deja_objetos_sueltos`, `migra_grupos_viejos_con_exportacion_activada` (io) y `las_transparentes_se_dibujan_despues_y_de_lejos_a_cerca` (render). Verificado en X11: un clic en posición suma 0.10, la transparencia deja ver los ejes a través del cubo y la casilla aparece debajo del nombre del grupo.
 
+## Extrusión 2D completada
+- **Modelo de datos**: `FormaTipo::Poligono` + `FormaData.poligono_puntos: Vec<[f32; 2]>` (contorno local, plano X/Y), `FormaData.poligono_profundidad: f32` y `FormaData.poligono_escala: f32`. `num_caras()` devuelve `2 + puntos.len()`; `refrescar_poligono()` ajusta `pixeles`/`cara_sel` conservando lo pintado; `nuevo_poligono()` y `contorno_centrado()` construyen la forma y separan el contorno de su centro.
+- **Geometría** (`simplified-geometry`): `ErrorContorno`, `area_firmada`, `limpiar_contorno`, `normalizar_contorno` (deja CCW), `centro_contorno`, `contorno_valido`, `triangular_contorno` (ear clipping para cóncavas) y `mallas_poligono`. Devuelve `2 tapas + N lados`; las tapas usan los triángulos y los lados `(dy, -dx)` como normal exterior. Se rechazan <3 puntos, área cero, lados cruzados y grosor ≤ 0. `mallas_forma` aplica `poligono_escala` a los puntos antes de extruir.
+- **Integración**: `mallas_forma` añade la rama `Poligono`, así el visor y el exportador GLB usan la misma ruta genérica (un primitive por malla, nunca caras de más de 4 vértices). La cara `i` de `pixeles` corresponde a la malla `i`.
+- **UI**: tercera subpestaña Extrusión con lista/estado vacío, editor 2D con cuadrícula, imán, arrastre de vértices, clic derecho para borrar el último y cierre haciendo clic en el primero o con «Cerrar contorno». El borrador no entra en el proyecto hasta «Listo». El botón **✎** de la lista de Formas abre el editor de un polígono existente.
+- **Cuadrícula estable**: el editor de contorno usa coordenadas del mundo y dibuja la cuadrícula sobre múltiplos de `poligono_ajuste`. `poligono_centro` solo desplaza la vista (se pone en la posición del polígono al abrirlo desde la lista); confirmar un borrador deja el centro en el origen, así que no hay salto ni desalineación. La posición de la forma puede quedar entre líneas (p. ej. 0.625) porque es el centro de su rectángulo, pero `posición + punto local` siempre cae sobre la cuadrícula.
+- **Redimensionar**: control **«Escala»** (0.1 a 5.0, con − / +) en el editor de Extrusión y en los parámetros de la forma activa (pestaña Formas). El editor 2D muestra el contorno a tamaño real (mundo); al guardar se divide por la escala y los puntos base no se deforman. Al recentrar tras mover vértices, el desplazamiento del centro se suma a la posición **multiplicado por la escala**.
+- **Centrado**: al crear o editar se guarda el contorno relativo a su rectángulo envolvente y la posición se ajusta a ese centro; moverse en pantalla no cambia, pero la rotación usa el eje propio. El lienzo compensa ese centro con `poligono_centro`, así que la cuadrícula sigue anclada al mundo.
+- **Persistencia**: `VERSION_PROYECTO = 5`. Un proyecto v3 con un polígono sin campos se migra al cuadrado por defecto de 1×1, grosor 1.0 y escala 1.0. `huella()` incluye el contorno, el grosor y la escala para que undo/redo detecte los cambios.
+- **Verificación**: `cargo build`, `cargo clippy --offline --workspace --all-targets` (0 avisos) y `cargo test --offline --workspace` (**70 tests**: 13 core + 15 geometry + 16 io + 2 materials + 16 app + 8 render).
+
 ## Ideas en espera (no implementar todavía)
-- **Polígonos personalizables por extrusión 2D**: el usuario dibuja un contorno plano (cuadrado, L, estrella, silueta) y le da grosor; el programa copia el contorno delante y detrás y une los bordes. Es la misma idea que el cuboide actual, pero con la silueta que el usuario quiera. Encaja con `shape_vertices`/`shape_faces` y con el pintado por cara; haría falta una `FormaTipo::Personalizada` (o equivalente), triangulación de caras cóncavas ("ear clipping"), UVs por cara y un editor 2D con cuadrícula. El usuario pidió dejarlo en la lista de espera por ahora; no hay fecha ni decisión de hacerlo antes o después del animador.
+- **Extrusión en el suelo (plano X/Z)**: la subpestaña Extrusión ya dibuja en X/Y y extruye en Z. Falta poder elegir el plano X/Z para siluetas vistas desde arriba.
 - **Polígonos libres en 3D** (mover vértices en el espacio): variante avanzada, mucho más trabajo; solo si algún día se pide.

@@ -20,8 +20,9 @@
 //! porque el callback de dibujo de egui lo necesita.
 
 use simplified_core::{
-    ElementoPapelera, FormaData, FormaPapelera, FormaTipo, GrupoData, GrupoPapelera, MaterialTipo,
-    ahora_unix, limpiar_papelera, redimensionar_pixeles,
+    ElementoPapelera, ErrorContorno, FormaData, FormaPapelera, FormaTipo, GrupoData, GrupoPapelera,
+    MaterialTipo, ahora_unix, contorno_valido, limpiar_papelera, normalizar_contorno,
+    redimensionar_pixeles,
 };
 use simplified_io::{
     Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
@@ -153,6 +154,11 @@ impl SharedState {
                 &mut h,
             );
             f.segmentos.hash(&mut h);
+            for p in &f.poligono_puntos {
+                f32s(p, &mut h);
+            }
+            f.poligono_profundidad.to_bits().hash(&mut h);
+            f.poligono_escala.to_bits().hash(&mut h);
             for v in &f.shape_vertices {
                 f32s(v, &mut h);
             }
@@ -465,6 +471,12 @@ fn main() {
         camara: CamaraOrbital::default(),
         raiz: RaizEscena::default(),
         editor_visible: true,
+        poligono_editando: None,
+        poligono_borrador: None,
+        poligono_ajuste: 0.25,
+        poligono_vista: 2.5,
+        poligono_centro: [0.0, 0.0],
+        poligono_vertice: None,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -684,6 +696,7 @@ struct Texts {
     cono: &'static str,
     capsula: &'static str,
     plano: &'static str,
+    poligono: &'static str,
     agregar: &'static str,
     forma_activa: &'static str,
     nombre: &'static str,
@@ -705,7 +718,6 @@ struct Texts {
     mat_mate: &'static str,
     mat_espejo: &'static str,
     transparencia: &'static str,
-    basico: &'static str,
     agrupaciones: &'static str,
     exportar_grupo: &'static str,
     nuevo_grupo: &'static str,
@@ -744,6 +756,22 @@ struct Texts {
     borrado_a_papelera: &'static str,
     editor: &'static str,
     ayuda_camara: &'static str,
+    extrusion: &'static str,
+    poligonos: &'static str,
+    crear_poligono: &'static str,
+    nuevo_poligono: &'static str,
+    editar_poligono: &'static str,
+    volver_poligonos: &'static str,
+    grosor: &'static str,
+    puntos: &'static str,
+    lados: &'static str,
+    ajuste: &'static str,
+    cerrar_contorno: &'static str,
+    deshacer_punto: &'static str,
+    listo: &'static str,
+    dibuja_poligono: &'static str,
+    contorno_invalido: &'static str,
+    borrador: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -775,6 +803,7 @@ const TEXTS: [Texts; 3] = [
         cono: "Cono",
         capsula: "Cápsula",
         plano: "Plano",
+        poligono: "Polígono",
         agregar: "Agregar",
         forma_activa: "Forma activa",
         nombre: "Nombre:",
@@ -797,7 +826,6 @@ const TEXTS: [Texts; 3] = [
         mat_mate: "Mate",
         mat_espejo: "Espejo",
         transparencia: "Transparencia:",
-        basico: "Básico",
         agrupaciones: "Agrupaciones",
         exportar_grupo: "Exportar como agrupación",
         nuevo_grupo: "Nuevo grupo",
@@ -835,6 +863,22 @@ const TEXTS: [Texts; 3] = [
         borrado_a_papelera: "«{}» se movió a la papelera. Se borrará para siempre en 48 h.",
         editor: "Editor",
         ayuda_camara: "Arrastra para girar · botón derecho para mover · rueda para acercar",
+        extrusion: "Extrusión",
+        poligonos: "Polígonos",
+        crear_poligono: "Crear polígono",
+        nuevo_poligono: "Nuevo polígono",
+        editar_poligono: "Editar",
+        volver_poligonos: "Volver a polígonos",
+        grosor: "Grosor (Z):",
+        puntos: "Puntos:",
+        lados: "lados",
+        ajuste: "Ajuste:",
+        cerrar_contorno: "Cerrar contorno",
+        deshacer_punto: "Deshacer punto",
+        listo: "Listo",
+        dibuja_poligono: "Dibuja una silueta plana y dale grosor para convertirla en 3D.",
+        contorno_invalido: "El contorno no es válido",
+        borrador: "borrador",
     },
     Texts {
         lienzo: "Canvas",
@@ -864,6 +908,7 @@ const TEXTS: [Texts; 3] = [
         cono: "Cone",
         capsula: "Capsule",
         plano: "Plane",
+        poligono: "Polygon",
         agregar: "Add",
         forma_activa: "Active shape",
         nombre: "Name:",
@@ -886,7 +931,6 @@ const TEXTS: [Texts; 3] = [
         mat_mate: "Matte",
         mat_espejo: "Mirror",
         transparencia: "Transparency:",
-        basico: "Basic",
         agrupaciones: "Groups",
         exportar_grupo: "Export as group",
         nuevo_grupo: "New group",
@@ -924,6 +968,22 @@ const TEXTS: [Texts; 3] = [
         borrado_a_papelera: "«{}» moved to the trash. It will be permanently deleted in 48 h.",
         editor: "Editor",
         ayuda_camara: "Drag to orbit · right button to pan · wheel to zoom",
+        extrusion: "Extrusion",
+        poligonos: "Polygons",
+        crear_poligono: "Create polygon",
+        nuevo_poligono: "New polygon",
+        editar_poligono: "Edit",
+        volver_poligonos: "Back to polygons",
+        grosor: "Thickness (Z):",
+        puntos: "Points:",
+        lados: "sides",
+        ajuste: "Snap:",
+        cerrar_contorno: "Close outline",
+        deshacer_punto: "Undo point",
+        listo: "Done",
+        dibuja_poligono: "Draw a flat outline and give it thickness to turn it into 3D.",
+        contorno_invalido: "The outline is not valid",
+        borrador: "draft",
     },
     Texts {
         lienzo: "Toile",
@@ -953,6 +1013,7 @@ const TEXTS: [Texts; 3] = [
         cono: "Cône",
         capsula: "Capsule",
         plano: "Plan",
+        poligono: "Polygone",
         agregar: "Ajouter",
         forma_activa: "Forme active",
         nombre: "Nom:",
@@ -975,7 +1036,6 @@ const TEXTS: [Texts; 3] = [
         mat_mate: "Mat",
         mat_espejo: "Miroir",
         transparencia: "Transparence:",
-        basico: "Basique",
         agrupaciones: "Groupes",
         exportar_grupo: "Exporter comme groupe",
         nuevo_grupo: "Nouveau groupe",
@@ -1013,6 +1073,22 @@ const TEXTS: [Texts; 3] = [
         borrado_a_papelera: "«{}» déplacé dans la corbeille. Il sera supprimé définitivement dans 48 h.",
         editor: "Éditeur",
         ayuda_camara: "Glisser pour tourner · bouton droit pour déplacer · molette pour zoomer",
+        extrusion: "Extrusion",
+        poligonos: "Polygones",
+        crear_poligono: "Créer un polygone",
+        nuevo_poligono: "Nouveau polygone",
+        editar_poligono: "Éditer",
+        volver_poligonos: "Retour aux polygones",
+        grosor: "Épaisseur (Z) :",
+        puntos: "Points :",
+        lados: "côtés",
+        ajuste: "Grille :",
+        cerrar_contorno: "Fermer le contour",
+        deshacer_punto: "Annuler le point",
+        listo: "Terminé",
+        dibuja_poligono: "Dessinez un contour plat et donnez-lui de l'épaisseur pour le passer en 3D.",
+        contorno_invalido: "Le contour n'est pas valide",
+        borrador: "brouillon",
     },
 ];
 
@@ -1213,6 +1289,26 @@ const PASO_POSICION: f32 = 0.10;
 const PASO_ROTACION: f32 = 0.10;
 const PASO_ESCALA: f32 = 0.10;
 
+/// Polígono que se está dibujando. Todavía no forma parte del proyecto: si el
+/// usuario cancela, desaparece sin dejar rastro en el historial.
+#[derive(Clone)]
+struct BorradorPoligono {
+    nombre: String,
+    puntos: Vec<[f32; 2]>,
+    profundidad: f32,
+    cerrado: bool,
+    error: Option<String>,
+}
+
+/// Acciones del lienzo 2D que no son un simple cambio de puntos.
+#[derive(Default)]
+struct AccionesEditor {
+    /// El usuario pidió cerrar el contorno.
+    cerrar: bool,
+    /// Al borrar vértices el contorno volvió a tener menos de 3: se reabre.
+    reabrir: bool,
+}
+
 struct UiApp {
     state: Arc<Mutex<SharedState>>,
     show_color_picker: bool,
@@ -1258,6 +1354,20 @@ struct UiApp {
     raiz: RaizEscena,
     /// El panel del editor se puede ocultar para ver la escena entera.
     editor_visible: bool,
+    /// Polígono que se está editando en la subpestaña Extrusión.
+    poligono_editando: Option<usize>,
+    /// Polígono en borrador; no entra en el proyecto hasta confirmarlo.
+    poligono_borrador: Option<BorradorPoligono>,
+    /// Imán de la cuadrícula del editor de polígonos (en unidades).
+    poligono_ajuste: f32,
+    /// Unidades visibles a cada lado del centro del lienzo.
+    poligono_vista: f32,
+    /// Centro del lienzo en coordenadas del mundo. La cuadrícula se dibuja
+    /// siempre sobre los múltiplos del mundo, así que al confirmar un polígono
+    /// los vértices no se desalinean aunque la vista cambie de centro.
+    poligono_centro: [f32; 2],
+    /// Vértice que se está arrastrando en el lienzo.
+    poligono_vertice: Option<usize>,
 }
 
 impl UiApp {
@@ -1890,7 +2000,7 @@ impl eframe::App for UiApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let pestanas = [
                         (0, self.tx().lienzo),
-                        (1, self.tx().forma),
+                        (1, self.tx().formas),
                         (2, self.tx().avanzado),
                         (3, self.tx().proyecto),
                     ];
@@ -2038,7 +2148,8 @@ impl UiApp {
                     | FormaTipo::Cuboide
                     | FormaTipo::PirCuadrada
                     | FormaTipo::Cilindro
-                    | FormaTipo::Cono => {
+                    | FormaTipo::Cono
+                    | FormaTipo::Poligono => {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.spacing_mut().button_padding.x = 7.0;
@@ -2267,17 +2378,21 @@ impl UiApp {
     fn ui_forma_tab(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if boton_pestana(ui, self.subtab == 0, self.tx().basico).clicked() {
+            if boton_pestana(ui, self.subtab == 0, self.tx().formas).clicked() {
                 self.subtab = 0;
             }
             if boton_pestana(ui, self.subtab == 1, self.tx().agrupaciones).clicked() {
                 self.subtab = 1;
+            }
+            if boton_pestana(ui, self.subtab == 2, self.tx().extrusion).clicked() {
+                self.subtab = 2;
             }
         });
         ui.add_space(4.0);
         match self.subtab {
             0 => self.ui_forma(ui, state),
             1 => self.ui_grupos(ui, state),
+            2 => self.ui_extrusion(ui, state),
             _ => {}
         }
     }
@@ -2291,6 +2406,7 @@ impl UiApp {
                 ui.separator();
 
                 let mut borrar: Option<usize> = None;
+                let mut editar_poligono: Option<usize> = None;
                 for i in 0..state.formas.len() {
                     let activa = state.forma_activa == i;
                     ui.horizontal(|ui| {
@@ -2309,8 +2425,13 @@ impl UiApp {
                             FormaTipo::Cono => self.tx().cono,
                             FormaTipo::Capsula => self.tx().capsula,
                             FormaTipo::Plano => self.tx().plano,
+                            FormaTipo::Poligono => self.tx().poligono,
                         };
                         ui.label(badge);
+                        if state.formas[i].tipo == FormaTipo::Poligono && ui.button("✎").clicked()
+                        {
+                            editar_poligono = Some(i);
+                        }
                         if ui.button("X").clicked() && state.formas.len() > 1 {
                             borrar = Some(i);
                         }
@@ -2328,8 +2449,28 @@ impl UiApp {
                 if let Some(i) = borrar {
                     self.borrado_pendiente = Some(BorradoPendiente::Forma(i));
                 }
+                if let Some(i) = editar_poligono {
+                    // Editar un polígono existente abandona cualquier borrador
+                    // que estuviera en curso y ajusta la vista a su tamaño.
+                    self.abrir_editor_poligono(state, i);
+                    self.subtab = 2;
+                }
+
+                if let Some(borrador) = &self.poligono_borrador {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                borrador.nombre,
+                                self.tx().borrador
+                            ))
+                            .color(TEXTO_SUAVE),
+                        );
+                    });
+                }
 
                 // Add button at bottom, with dropdown
+                let mut crear_poligono = false;
                 ui.horizontal(|ui| {
                     egui::menu::menu_button(
                         ui,
@@ -2377,9 +2518,17 @@ impl UiApp {
                                 add_forma(state, FormaTipo::Plano);
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            if ui.button(self.tx().poligono).clicked() {
+                                crear_poligono = true;
+                                ui.close_menu();
+                            }
                         },
                     );
                 });
+                if crear_poligono {
+                    self.crear_borrador_poligono(state);
+                }
 
                 ui.separator();
                 encabezado(ui, self.tx().forma_activa);
@@ -2590,6 +2739,11 @@ impl UiApp {
                         let mut c = self.param_f32(ui, tx.ancho, &mut forma.plano_ancho);
                         c |= self.param_f32(ui, tx.alto, &mut forma.plano_alto);
                         changed |= c;
+                    }
+                    FormaTipo::Poligono => {
+                        // El contorno se edita en la subpestaña Extrusión; aquí
+                        // queda el tamaño, que es lo que más se toca al final.
+                        changed |= self.param_f32(ui, tx.escala, &mut forma.poligono_escala);
                     }
                 }
 
@@ -2878,6 +3032,567 @@ impl UiApp {
                 ui.separator();
                 ui.separator();
             });
+    }
+
+    // -- Extrusión: lista y editor de polígonos -----------------------------
+
+    /// Nombre libre para el próximo polígono: «Polígono 1», «Polígono 2»…
+    ///
+    /// Se buscan nombres ya usados para que borrar uno y crear otro no repita
+    /// el mismo nombre.
+    fn siguiente_nombre_poligono(&self, state: &SharedState) -> String {
+        let base = self.tx().poligono;
+        let mut n = 1;
+        loop {
+            let candidato = format!("{} {}", base, n);
+            if !state.formas.iter().any(|f| f.nombre == candidato) {
+                return candidato;
+            }
+            n += 1;
+        }
+    }
+
+    /// Empieza un polígono nuevo. Todavía no toca el proyecto: vive en
+    /// `poligono_borrador` hasta que el usuario pulsa «Listo».
+    fn crear_borrador_poligono(&mut self, state: &mut SharedState) {
+        let nombre = self.siguiente_nombre_poligono(state);
+        self.poligono_editando = None;
+        self.poligono_borrador = Some(BorradorPoligono {
+            nombre,
+            puntos: Vec::new(),
+            profundidad: 1.0,
+            cerrado: false,
+            error: None,
+        });
+        self.poligono_vista = 2.5;
+        self.poligono_centro = [0.0, 0.0];
+        self.poligono_ajuste = 0.25;
+        self.poligono_vertice = None;
+        self.subtab = 2;
+    }
+
+    /// Convierte el borrador en una forma real del proyecto.
+    fn confirmar_poligono(&mut self, state: &mut SharedState) {
+        let Some(borrador) = self.poligono_borrador.clone() else {
+            return;
+        };
+        if let Err(e) = contorno_valido(&borrador.puntos) {
+            let texto = format!("{}: {}", self.tx().contorno_invalido, e);
+            if let Some(b) = &mut self.poligono_borrador {
+                b.error = Some(texto);
+            }
+            return;
+        }
+
+        // Se guardan los puntos relativos a su centro y el centro pasa a ser
+        // la posición de la forma: queda donde se dibujó, pero gira sobre sí
+        // misma.
+        let (relativos, centro) = FormaData::contorno_centrado(&borrador.puntos);
+        let mut forma = FormaData::nuevo_poligono(
+            relativos,
+            borrador.profundidad,
+            state.tex_size,
+            borrador.nombre,
+        );
+        forma.posicion = [centro[0], centro[1], 0.0];
+        state.formas.push(forma);
+        state.forma_activa = state.formas.len() - 1;
+        state.shape_dirty = true;
+        state.dirty = true;
+
+        self.poligono_borrador = None;
+        self.poligono_editando = Some(state.forma_activa);
+    }
+
+    /// Abre el editor de un polígono que ya existe y ajusta la vista a su
+    /// tamaño para que quepa entero en el lienzo.
+    fn abrir_editor_poligono(&mut self, state: &mut SharedState, i: usize) {
+        self.poligono_borrador = None;
+        self.poligono_editando = Some(i);
+        state.forma_activa = i;
+        let extension = state.formas[i]
+            .poligono_puntos
+            .iter()
+            .fold(0.0f32, |m, p| m.max(p[0].abs()).max(p[1].abs()))
+            * state.formas[i].poligono_escala.max(0.01);
+        self.poligono_vista = (extension * 1.2).max(1.0);
+        // El lienzo muestra coordenadas del mundo; se centra en el polígono
+        // para que se vea entero aunque se dibujara lejos del origen.
+        self.poligono_centro = [state.formas[i].posicion[0], state.formas[i].posicion[1]];
+        self.poligono_vertice = None;
+    }
+
+    /// Pantalla de la subpestaña Extrusión.
+    fn ui_extrusion(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
+        ui.spacing_mut().interact_size.y = 28.0;
+        if let Some(borrador) = self.poligono_borrador.clone() {
+            self.ui_borrador_poligono(ui, state, borrador);
+            return;
+        }
+        if let Some(i) = self.poligono_editando {
+            if i < state.formas.len() && state.formas[i].tipo == FormaTipo::Poligono {
+                self.ui_editar_poligono(ui, state, i);
+                return;
+            }
+            self.poligono_editando = None;
+        }
+        self.ui_lista_poligonos(ui, state);
+    }
+
+    fn ui_lista_poligonos(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().extrusion);
+                ui.separator();
+
+                let indices: Vec<usize> = (0..state.formas.len())
+                    .filter(|&i| state.formas[i].tipo == FormaTipo::Poligono)
+                    .collect();
+
+                if indices.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(self.tx().dibuja_poligono).color(TEXTO_SUAVE));
+                        ui.add_space(12.0);
+                        if boton_primario(ui, self.tx().crear_poligono).clicked() {
+                            self.crear_borrador_poligono(state);
+                        }
+                    });
+                    return;
+                }
+
+                subencabezado(ui, self.tx().poligonos);
+                let mut editar: Option<usize> = None;
+                for &i in &indices {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(state.forma_activa == i, &state.formas[i].nombre)
+                            .clicked()
+                        {
+                            state.forma_activa = i;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {}",
+                                state.formas[i].poligono_puntos.len(),
+                                self.tx().lados
+                            ))
+                            .color(TEXTO_SUAVE),
+                        );
+                        if ui.button(self.tx().editar_poligono).clicked() {
+                            editar = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = editar {
+                    self.abrir_editor_poligono(state, i);
+                }
+
+                ui.add_space(8.0);
+                if boton_primario(ui, self.tx().nuevo_poligono).clicked() {
+                    self.crear_borrador_poligono(state);
+                }
+            });
+    }
+
+    /// Cabecera común de los dos lienzos de polígono (borrador y edición).
+    fn cabecera_poligono(&self, ui: &mut egui::Ui, nombre: &str) {
+        encabezado(ui, nombre);
+        ui.label(egui::RichText::new(self.tx().dibuja_poligono).color(TEXTO_SUAVE));
+        ui.add_space(4.0);
+    }
+
+    /// Fila con el número de puntos y de lados del contorno.
+    fn resumen_contorno(&self, ui: &mut egui::Ui, puntos: usize) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.tx().puntos);
+            ui.label(format!("{puntos}"));
+            ui.separator();
+            ui.label(format!("{puntos} {}", self.tx().lados));
+        });
+    }
+
+    /// Fila del imán de la cuadrícula.
+    fn fila_ajuste(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(self.tx().ajuste);
+            ui.add(
+                egui::DragValue::new(&mut self.poligono_ajuste)
+                    .speed(0.05)
+                    .range(0.05..=1.0),
+            );
+        });
+    }
+
+    fn ui_borrador_poligono(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut SharedState,
+        mut borrador: BorradorPoligono,
+    ) {
+        let mut cancelar = false;
+        let mut confirmar = false;
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                self.cabecera_poligono(ui, &borrador.nombre);
+
+                let mut puntos = borrador.puntos.clone();
+                let acciones = self.editor_contorno(ui, &mut puntos, borrador.cerrado, true);
+                borrador.puntos = puntos;
+                if acciones.cerrar {
+                    borrador.cerrado = true;
+                    borrador.error = None;
+                }
+                if acciones.reabrir {
+                    borrador.cerrado = false;
+                }
+                if borrador.cerrado && borrador.puntos.len() < 3 {
+                    borrador.cerrado = false;
+                }
+
+                ui.add_space(4.0);
+                self.resumen_contorno(ui, borrador.puntos.len());
+
+                self.param_f32(ui, self.tx().grosor, &mut borrador.profundidad);
+
+                self.fila_ajuste(ui);
+
+                if let Some(err) = &borrador.error {
+                    ui.colored_label(PELIGRO, err);
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if !borrador.cerrado {
+                        let puede = borrador.puntos.len() >= 3;
+                        if ui
+                            .add_enabled(puede, egui::Button::new(self.tx().cerrar_contorno))
+                            .clicked()
+                        {
+                            borrador.cerrado = true;
+                            borrador.error = None;
+                        }
+                    } else if boton_primario(ui, self.tx().listo).clicked() {
+                        confirmar = true;
+                    }
+                    if ui.button(self.tx().deshacer_punto).clicked() && !borrador.puntos.is_empty()
+                    {
+                        borrador.puntos.pop();
+                        if borrador.puntos.len() < 3 {
+                            borrador.cerrado = false;
+                        }
+                        borrador.error = None;
+                    }
+                    if ui.button(self.tx().cancelar).clicked() {
+                        cancelar = true;
+                    }
+                });
+            });
+
+        if confirmar {
+            self.poligono_borrador = Some(borrador);
+            self.confirmar_poligono(state);
+        } else if cancelar {
+            self.poligono_borrador = None;
+            self.poligono_editando = None;
+        } else {
+            self.poligono_borrador = Some(borrador);
+        }
+    }
+
+    fn ui_editar_poligono(&mut self, ui: &mut egui::Ui, state: &mut SharedState, i: usize) {
+        let nombre = state.formas[i].nombre.clone();
+        let mut puntos = state.formas[i].poligono_puntos.clone();
+        let mut profundidad = state.formas[i].poligono_profundidad;
+        let mut escala = state.formas[i].poligono_escala.max(0.01);
+        let posicion = state.formas[i].posicion;
+        // El lienzo trabaja en coordenadas del mundo: muestra exactamente lo
+        // que se dibujó antes de confirmar. Así la cuadrícula no cambia de
+        // sitio ni los vértices se salen de sus líneas.
+        let mut visibles: Vec<[f32; 2]> = puntos
+            .iter()
+            .map(|p| [posicion[0] + p[0] * escala, posicion[1] + p[1] * escala])
+            .collect();
+        let antes = visibles.clone();
+        let mut salir = false;
+        let mut error_contorno: Option<ErrorContorno> = None;
+        let mut cambio = false;
+
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                if ui
+                    .button(format!("← {}", self.tx().volver_poligonos))
+                    .clicked()
+                {
+                    salir = true;
+                }
+                self.cabecera_poligono(ui, &nombre);
+
+                // Un polígono existente siempre está cerrado; se puede seguir
+                // editando (arrastrar, añadir y borrar vértices).
+                let _ = self.editor_contorno(ui, &mut visibles, true, false);
+                error_contorno = contorno_valido(&visibles).err();
+                if let Some(e) = &error_contorno {
+                    ui.colored_label(PELIGRO, format!("{}: {e}", self.tx().contorno_invalido));
+                }
+
+                ui.add_space(4.0);
+                self.resumen_contorno(ui, visibles.len());
+
+                if self.param_f32(ui, self.tx().grosor, &mut profundidad) {
+                    cambio = true;
+                }
+                if self.param_f32(ui, self.tx().escala, &mut escala) {
+                    cambio = true;
+                    // Al cambiar el tamaño, la vista se ajusta para que el
+                    // contorno siga entrando entero en el lienzo.
+                    let extension = puntos
+                        .iter()
+                        .fold(0.0f32, |m, p| m.max(p[0].abs()).max(p[1].abs()))
+                        * escala;
+                    self.poligono_vista = (extension * 1.2).max(1.0);
+                }
+
+                self.fila_ajuste(ui);
+
+                ui.add_space(6.0);
+                if boton_primario(ui, self.tx().listo).clicked() {
+                    salir = true;
+                }
+            });
+
+        let valido = error_contorno.is_none();
+        let contorno_cambiado = visibles != antes && valido;
+        if contorno_cambiado {
+            // De coordenadas del mundo a la silueta base.
+            let base: Vec<[f32; 2]> = visibles
+                .iter()
+                .map(|p| [(p[0] - posicion[0]) / escala, (p[1] - posicion[1]) / escala])
+                .collect();
+            puntos = normalizar_contorno(&base);
+            cambio = true;
+        }
+
+        if cambio {
+            // Si el contorno quedó inválido solo se aplica el cambio de
+            // grosor o de escala; el contorno anterior se conserva.
+            if contorno_cambiado {
+                // Se vuelve a centrar el contorno en su posición: así el eje
+                // de rotación sigue pasando por el centro aunque se muevan
+                // vértices. La forma no se mueve en pantalla porque el centro
+                // se suma a la posición (en unidades del mundo, ya escalado).
+                let (relativos, centro) = FormaData::contorno_centrado(&puntos);
+                state.formas[i].poligono_puntos = relativos;
+                state.formas[i].posicion[0] = posicion[0] + centro[0] * escala;
+                state.formas[i].posicion[1] = posicion[1] + centro[1] * escala;
+            }
+            state.formas[i].poligono_profundidad = profundidad;
+            state.formas[i].poligono_escala = escala.clamp(0.05, 5.0);
+            state.formas[i].refrescar_poligono(state.tex_size);
+            state.formas[i].revision = state.formas[i].revision.wrapping_add(1);
+            state.shape_dirty = true;
+            state.dirty = true;
+        }
+        if salir {
+            self.poligono_editando = None;
+            self.poligono_vertice = None;
+        }
+    }
+
+    /// Lienzo 2D del contorno. Devuelve las acciones que no son simples
+    /// cambios de puntos (cerrar el contorno o reabrirlo).
+    ///
+    /// - Clic en vacío: añade un vértice en la cuadrícula.
+    /// - Clic en el primer vértice: cierra el contorno (solo en borradores).
+    /// - Arrastrar un vértice: lo mueve por la cuadrícula.
+    /// - Clic derecho: borra el último vértice.
+    fn editor_contorno(
+        &mut self,
+        ui: &mut egui::Ui,
+        puntos: &mut Vec<[f32; 2]>,
+        cerrado: bool,
+        es_borrador: bool,
+    ) -> AccionesEditor {
+        let lado = ui.available_width().clamp(200.0, 320.0);
+        let (resp, painter) = ui
+            .horizontal(|ui| {
+                ui.add_space(((ui.available_width() - lado) * 0.5).max(0.0));
+                ui.allocate_painter(egui::Vec2::splat(lado), egui::Sense::click_and_drag())
+            })
+            .inner;
+
+        let rect = resp.rect;
+        let vista = self.poligono_vista.max(0.5);
+        let mitad = lado * 0.5;
+        // El lienzo enseña coordenadas del mundo. `poligono_centro` solo mueve
+        // la vista (para centrar la forma); la cuadrícula y el imán siguen
+        // anclados a los múltiplos del mundo.
+        let centro = self.poligono_centro;
+        let a_pantalla = |p: [f32; 2]| -> egui::Pos2 {
+            egui::pos2(
+                rect.center().x + (p[0] - centro[0]) / vista * mitad,
+                rect.center().y - (p[1] - centro[1]) / vista * mitad,
+            )
+        };
+        let del_raton = |pos: egui::Pos2| -> [f32; 2] {
+            [
+                (pos.x - rect.center().x) / mitad * vista + centro[0],
+                -(pos.y - rect.center().y) / mitad * vista + centro[1],
+            ]
+        };
+        let paso = self.poligono_ajuste.max(0.01);
+        let ajustar = |v: f32| -> f32 { (v / paso).round() * paso };
+
+        painter.rect_filled(rect, 6.0, ENTRADA);
+        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, BORDE));
+
+        // Cuadrícula. Se dibuja como máximo una línea cada `vista/16` para que
+        // no se convierta en una mancha cuando el ajuste es muy fino. Las
+        // líneas van sobre múltiplos del mundo, no sobre el centro de la
+        // vista, así que la cuadrícula no se mueve al cambiar de forma.
+        let rejilla = paso.max(vista / 16.0);
+        let desde_x = ((centro[0] - vista) / rejilla).ceil() as i32;
+        let hasta_x = ((centro[0] + vista) / rejilla).floor() as i32;
+        for k in desde_x..=hasta_x {
+            let t = k as f32 * rejilla;
+            let color = if k == 0 { BORDE } else { SUPERFICIE_ALT };
+            let x = a_pantalla([t, 0.0]).x;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0, color),
+            );
+        }
+        let desde_y = ((centro[1] - vista) / rejilla).ceil() as i32;
+        let hasta_y = ((centro[1] + vista) / rejilla).floor() as i32;
+        for k in desde_y..=hasta_y {
+            let t = k as f32 * rejilla;
+            let color = if k == 0 { BORDE } else { SUPERFICIE_ALT };
+            let y = a_pantalla([0.0, t]).y;
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                egui::Stroke::new(1.0, color),
+            );
+        }
+
+        // Vértice más cercano al puntero, si lo hay a menos de 14 px.
+        let cerca_de = |puntos: &[[f32; 2]], pos: egui::Pos2| -> Option<usize> {
+            let mut mejor = 14.0f32;
+            let mut cual = None;
+            for (idx, p) in puntos.iter().enumerate() {
+                let d = a_pantalla(*p).distance(pos);
+                if d < mejor {
+                    mejor = d;
+                    cual = Some(idx);
+                }
+            }
+            cual
+        };
+
+        if resp.drag_started() {
+            self.poligono_vertice = resp
+                .interact_pointer_pos()
+                .and_then(|pos| cerca_de(puntos, pos));
+        }
+        if resp.dragged()
+            && let (Some(v), Some(pos)) = (self.poligono_vertice, resp.interact_pointer_pos())
+            && v < puntos.len()
+        {
+            let w = del_raton(pos);
+            puntos[v] = [ajustar(w[0]), ajustar(w[1])];
+        }
+        if resp.drag_stopped() {
+            self.poligono_vertice = None;
+        }
+
+        let mut acciones = AccionesEditor::default();
+
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            match cerca_de(puntos, pos) {
+                Some(0) if es_borrador && !cerrado && puntos.len() >= 3 => {
+                    acciones.cerrar = true;
+                }
+                Some(_) => {}
+                None => {
+                    // En un borrador cerrado, un clic en vacío no añade nada:
+                    // primero hay que reabrirlo borrando un punto.
+                    if !(es_borrador && cerrado) {
+                        let w = del_raton(pos);
+                        let p = [ajustar(w[0]), ajustar(w[1])];
+                        let repetido = puntos.last().is_some_and(|q| {
+                            (q[0] - p[0]).abs() < 1e-5 && (q[1] - p[1]).abs() < 1e-5
+                        });
+                        if !repetido {
+                            puntos.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        if resp.secondary_clicked() {
+            // En un polígono que ya existe nunca se baja de 3 vértices.
+            let minimo = if es_borrador { 1 } else { 4 };
+            if puntos.len() >= minimo {
+                puntos.pop();
+                if es_borrador && puntos.len() < 3 {
+                    acciones.reabrir = true;
+                }
+            }
+        }
+
+        // Aristas.
+        let n = puntos.len();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if j == 0 && es_borrador && !cerrado && n >= 3 {
+                continue; // el lado de cierre todavía no existe
+            }
+            painter.line_segment(
+                [a_pantalla(puntos[i]), a_pantalla(puntos[j])],
+                egui::Stroke::new(2.0, ACENTO),
+            );
+        }
+        // Pista del lado que falta por cerrar.
+        if es_borrador && !cerrado && n >= 3 {
+            painter.line_segment(
+                [a_pantalla(puntos[n - 1]), a_pantalla(puntos[0])],
+                egui::Stroke::new(1.0, TEXTO_SUAVE),
+            );
+        }
+
+        // Vértices.
+        for (i, p) in puntos.iter().enumerate() {
+            let s = a_pantalla(*p);
+            let primero = i == 0 && es_borrador && !cerrado && n >= 3;
+            let arrastrando = self.poligono_vertice == Some(i);
+            let radio = if primero { 7.0 } else { 5.0 };
+            let relleno = if arrastrando {
+                TEXTO
+            } else if primero {
+                AVISO
+            } else {
+                ACENTO
+            };
+            painter.circle_filled(s, radio, relleno);
+            painter.circle_stroke(s, radio, egui::Stroke::new(1.5, ENTRADA));
+        }
+
+        // Punto fantasma bajo el cursor para ver dónde caerá el vértice.
+        if let Some(pos) = resp.hover_pos()
+            && cerca_de(puntos, pos).is_none()
+            && !(es_borrador && cerrado)
+        {
+            let w = del_raton(pos);
+            let p = [ajustar(w[0]), ajustar(w[1])];
+            painter.circle_stroke(a_pantalla(p), 4.0, egui::Stroke::new(1.0, TEXTO_SUAVE));
+        }
+
+        acciones
     }
 
     fn ui_avanzado(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
@@ -3207,6 +3922,12 @@ mod tests {
             camara: CamaraOrbital::default(),
             raiz: RaizEscena::default(),
             editor_visible: true,
+            poligono_editando: None,
+            poligono_borrador: None,
+            poligono_ajuste: 0.25,
+            poligono_vista: 2.5,
+            poligono_centro: [0.0, 0.0],
+            poligono_vertice: None,
         }
     }
 
@@ -3434,5 +4155,125 @@ mod tests {
 
         aplicar_proyecto(&mut state, data, "x".into(), path);
         assert!(!state.formas[0].oculta, "al abrir todo debe verse");
+    }
+
+    #[test]
+    fn confirmar_un_poligono_lo_coloca_en_su_centro() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+
+        app.crear_borrador_poligono(&mut state);
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[2.0, 3.0], [4.0, 3.0], [4.0, 5.0], [2.0, 5.0]];
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+
+        assert!(app.poligono_borrador.is_none());
+        assert_eq!(state.formas.len(), 2);
+        let forma = state.formas.last().unwrap();
+        assert_eq!(forma.tipo, FormaTipo::Poligono);
+        assert_eq!(forma.nombre, "Polígono 1");
+        // Queda en el sitio donde se dibujó: el centro del cuadrado.
+        assert_eq!(forma.posicion, [3.0, 4.0, 0.0]);
+        // Pero los puntos se guardan alrededor del origen para girar sobre sí.
+        assert_eq!(forma.poligono_puntos.len(), 4);
+        assert!(
+            forma
+                .poligono_puntos
+                .iter()
+                .all(|p| p[0].abs() <= 1.0 && p[1].abs() <= 1.0)
+        );
+        assert_eq!(forma.pixeles.len(), 6, "2 tapas + 4 lados");
+        assert_eq!(app.poligono_editando, Some(1));
+    }
+
+    #[test]
+    fn confirmar_no_mueve_los_vertices_ni_la_cuadricula() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let dibujados = vec![[0.25, 0.25], [1.0, 0.25], [1.0, 1.0], [0.25, 1.0]];
+
+        app.crear_borrador_poligono(&mut state);
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = dibujados.clone();
+            b.cerrado = true;
+        }
+        // La vista del borrador está centrada en el origen del mundo.
+        assert_eq!(app.poligono_centro, [0.0, 0.0]);
+        app.confirmar_poligono(&mut state);
+
+        // Confirmar no recentra el lienzo: si el centro cambiara, la
+        // cuadrícula parecería moverse aunque los vértices no se tocaran.
+        assert_eq!(app.poligono_centro, [0.0, 0.0]);
+
+        let forma = state.formas.last().unwrap();
+        // El centro del rectángulo (0.625) no cae en la rejilla de 0.25, pero
+        // los vértices del mundo sí: son los mismos que se dibujaron.
+        assert!((forma.posicion[0] - 0.625).abs() < 1e-6);
+        for (dib, rel) in dibujados.iter().zip(&forma.poligono_puntos) {
+            let mundo = [forma.posicion[0] + rel[0], forma.posicion[1] + rel[1]];
+            assert!((mundo[0] - dib[0]).abs() < 1e-6);
+            assert!((mundo[1] - dib[1]).abs() < 1e-6);
+            for c in mundo {
+                let multiples = c / 0.25;
+                assert!(
+                    (multiples - multiples.round()).abs() < 1e-5,
+                    "el vértice {mundo:?} debe seguir en la cuadrícula"
+                );
+            }
+        }
+
+        // Al reabrir desde la lista, la vista se centra en el polígono.
+        let idx = state.formas.len() - 1;
+        app.abrir_editor_poligono(&mut state, idx);
+        assert_eq!(app.poligono_centro, [0.625, 0.625]);
+    }
+
+    #[test]
+    fn un_contorno_invalido_no_crea_poligono() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+
+        app.crear_borrador_poligono(&mut state);
+        app.poligono_borrador.as_mut().unwrap().puntos = vec![[0.0, 0.0], [1.0, 0.0]];
+        app.confirmar_poligono(&mut state);
+
+        assert_eq!(state.formas.len(), 1, "no debe entrar nada en la escena");
+        assert!(app.poligono_borrador.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn la_subpestana_extrusion_se_dibuja_sin_panicos() {
+        let ctx = egui::Context::default();
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+
+        let dibujar = |app: &mut UiApp, state: &mut SharedState| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.ui_extrusion(ui, state));
+            });
+        };
+
+        // Lista vacía.
+        dibujar(&mut app, &mut state);
+
+        // Borrador a medio dibujar.
+        app.crear_borrador_poligono(&mut state);
+        app.poligono_borrador.as_mut().unwrap().puntos =
+            vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+        dibujar(&mut app, &mut state);
+
+        // Polígono ya confirmado, en modo edición.
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+        dibujar(&mut app, &mut state);
+        assert_eq!(state.formas.len(), 2);
     }
 }

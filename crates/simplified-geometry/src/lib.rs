@@ -14,7 +14,8 @@
 //!
 //! Cada generador devuelve una [`MallaDatos`] por cara pintable: la esfera, la
 //! cápsula y el plano tienen una sola; el cilindro devuelve 6 (tapa, base y
-//! 4 lados) y el cono 5 (base y 4 lados).
+//! 4 lados) y el cono 5 (base y 4 lados). El polígono extruido devuelve 2
+//! tapas + un lado por arista, y se genera a partir de un contorno 2D.
 
 /// Una malla lista para subir a la tarjeta gráfica.
 ///
@@ -309,6 +310,348 @@ pub fn malla_plano(ancho: f32, alto: f32) -> MallaDatos {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Polígonos extruidos
+// ---------------------------------------------------------------------------
+
+/// Tolerancia para comparar puntos y detectar líneas casi rectas.
+const EPS: f32 = 1e-6;
+
+/// Por qué un contorno 2D no se puede convertir en un polígono.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorContorno {
+    /// Hacen falta al menos tres vértices distintos.
+    MuyPocosPuntos,
+    /// El contorno no encierra superficie (todos los puntos están en línea).
+    AreaCero,
+    /// Dos lados se cruzan; el contorno no es una silueta válida.
+    Autointersectado,
+    /// El grosor debe ser mayor que cero.
+    ProfundidadInvalida,
+    /// El contorno es válido pero la triangulación no encontró una oreja.
+    NoTriangulable,
+}
+
+impl std::fmt::Display for ErrorContorno {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let texto = match self {
+            ErrorContorno::MuyPocosPuntos => "El contorno necesita al menos 3 puntos distintos",
+            ErrorContorno::AreaCero => "El contorno no tiene superficie",
+            ErrorContorno::Autointersectado => "El contorno se cruza a sí mismo",
+            ErrorContorno::ProfundidadInvalida => "El grosor debe ser mayor que 0",
+            ErrorContorno::NoTriangulable => "El contorno no se pudo triangular",
+        };
+        f.write_str(texto)
+    }
+}
+
+impl std::error::Error for ErrorContorno {}
+
+fn casi_igual(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() <= EPS
+}
+
+/// Producto cruz de `(b - a)` y `(c - a)`.
+///
+/// Positivo si `a → b → c` gira a la izquierda (sentido antihorario), negativo
+/// si gira a la derecha y cero si los tres puntos están alineados.
+fn orientacion(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Área con signo del contorno.
+///
+/// Positiva si los puntos van en sentido antihorario (CCW) y negativa si van
+/// en sentido horario. Su valor absoluto es la superficie real.
+pub fn area_firmada(contorno: &[[f32; 2]]) -> f32 {
+    if contorno.len() < 3 {
+        return 0.0;
+    }
+    let mut suma = 0.0;
+    for i in 0..contorno.len() {
+        let a = contorno[i];
+        let b = contorno[(i + 1) % contorno.len()];
+        suma += a[0] * b[1] - b[0] * a[1];
+    }
+    suma * 0.5
+}
+
+/// Quita puntos repetidos y puntos que no cambian la forma (colineales).
+///
+/// Así la triangulación y el número de caras son estables: un punto en medio
+/// de una línea recta no crea una cara nueva que no aporta nada.
+pub fn limpiar_contorno(contorno: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut limpio: Vec<[f32; 2]> = Vec::with_capacity(contorno.len());
+    for &p in contorno {
+        if limpio.last().is_none_or(|q| !casi_igual(*q, p)) {
+            limpio.push(p);
+        }
+    }
+    if limpio.len() > 1 && casi_igual(limpio[0], *limpio.last().unwrap()) {
+        limpio.pop();
+    }
+
+    // Quitar colineales de una en una: al quitar una, sus vecinos pueden
+    // quedar alineados y también deben salir.
+    loop {
+        if limpio.len() < 3 {
+            break;
+        }
+        let n = limpio.len();
+        let mut quitar = None;
+        for i in 0..n {
+            let a = limpio[(i + n - 1) % n];
+            let b = limpio[i];
+            let c = limpio[(i + 1) % n];
+            if orientacion(a, b, c).abs() <= EPS {
+                quitar = Some(i);
+                break;
+            }
+        }
+        match quitar {
+            Some(i) => {
+                limpio.remove(i);
+            }
+            None => break,
+        }
+    }
+    limpio
+}
+
+/// Limpia el contorno y lo deja en sentido antihorario.
+///
+/// Trabajar siempre en CCW simplifica la triangulación y hace que las normales
+/// de las tapas apunten hacia fuera sin casos especiales.
+pub fn normalizar_contorno(contorno: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut limpio = limpiar_contorno(contorno);
+    if limpio.len() >= 3 && area_firmada(&limpio) < 0.0 {
+        limpio.reverse();
+    }
+    limpio
+}
+
+/// Centro del rectángulo que envuelve al contorno.
+///
+/// Se usa para que el objeto gire sobre su propio centro aunque el usuario lo
+/// haya dibujado lejos del origen.
+pub fn centro_contorno(contorno: &[[f32; 2]]) -> [f32; 2] {
+    if contorno.is_empty() {
+        return [0.0, 0.0];
+    }
+    let (min, max) = limites_contorno(contorno);
+    [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5]
+}
+
+/// Esquinas `(mínimo, máximo)` del rectángulo que envuelve al contorno.
+fn limites_contorno(contorno: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    let mut min = [f32::INFINITY, f32::INFINITY];
+    let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for p in contorno {
+        min[0] = min[0].min(p[0]);
+        min[1] = min[1].min(p[1]);
+        max[0] = max[0].max(p[0]);
+        max[1] = max[1].max(p[1]);
+    }
+    (min, max)
+}
+
+fn punto_en_segmento(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> bool {
+    p[0] >= a[0].min(b[0]) - EPS
+        && p[0] <= a[0].max(b[0]) + EPS
+        && p[1] >= a[1].min(b[1]) - EPS
+        && p[1] <= a[1].max(b[1]) + EPS
+}
+
+fn segmentos_se_cruzan(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let o1 = orientacion(a, b, c);
+    let o2 = orientacion(a, b, d);
+    let o3 = orientacion(c, d, a);
+    let o4 = orientacion(c, d, b);
+
+    let cruce_propio = ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS));
+    if cruce_propio {
+        return true;
+    }
+
+    // Casos en los que un extremo toca el otro segmento (incluye solaparse).
+    (o1.abs() <= EPS && punto_en_segmento(a, b, c))
+        || (o2.abs() <= EPS && punto_en_segmento(a, b, d))
+        || (o3.abs() <= EPS && punto_en_segmento(c, d, a))
+        || (o4.abs() <= EPS && punto_en_segmento(c, d, b))
+}
+
+/// Comprueba que el contorno se puede extruir.
+///
+/// No exige un sentido de giro concreto: [`normalizar_contorno`] se encarga de
+/// dejarlo en CCW. Lo que sí rechaza es un contorno cruzado, con menos de tres
+/// puntos o sin superficie.
+pub fn contorno_valido(contorno: &[[f32; 2]]) -> Result<(), ErrorContorno> {
+    let limpio = normalizar_contorno(contorno);
+    if limpio.len() < 3 {
+        return Err(ErrorContorno::MuyPocosPuntos);
+    }
+    if area_firmada(&limpio).abs() <= EPS {
+        return Err(ErrorContorno::AreaCero);
+    }
+
+    let n = limpio.len();
+    for i in 0..n {
+        let a = limpio[i];
+        let b = limpio[(i + 1) % n];
+        for j in (i + 1)..n {
+            // Los lados vecinos comparten un vértice: no cuentan como cruce.
+            if (i + 1) % n == j || (j + 1) % n == i {
+                continue;
+            }
+            let c = limpio[j];
+            let d = limpio[(j + 1) % n];
+            if segmentos_se_cruzan(a, b, c, d) {
+                return Err(ErrorContorno::Autointersectado);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn punto_en_triangulo(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let d1 = orientacion(a, b, p);
+    let d2 = orientacion(b, c, p);
+    let d3 = orientacion(c, a, p);
+    (d1 >= -EPS && d2 >= -EPS && d3 >= -EPS) || (d1 <= EPS && d2 <= EPS && d3 <= EPS)
+}
+
+/// Parte un contorno en triángulos con el método de "cortar orejas".
+///
+/// Una oreja es una esquina convexa cuyo triángulo no contiene ningún otro
+/// vértice. Se corta, se repite con el resto y al final queda un triángulo.
+/// Devuelve índices sobre el contorno **normalizado** (limpio y en CCW), en el
+/// mismo orden que devuelve [`normalizar_contorno`].
+pub fn triangular_contorno(contorno: &[[f32; 2]]) -> Result<Vec<[usize; 3]>, ErrorContorno> {
+    contorno_valido(contorno)?;
+    triangular_normalizado(&normalizar_contorno(contorno))
+}
+
+/// Igual que [`triangular_contorno`], pero recibe un contorno ya validado,
+/// limpio y en sentido antihorario. Evita repetir la validación y la limpieza
+/// cuando quien llama ya las hizo (por ejemplo, `mallas_poligono`).
+fn triangular_normalizado(puntos: &[[f32; 2]]) -> Result<Vec<[usize; 3]>, ErrorContorno> {
+    let mut indices: Vec<usize> = (0..puntos.len()).collect();
+    let mut triangulos = Vec::with_capacity(puntos.len().saturating_sub(2));
+
+    while indices.len() > 3 {
+        let m = indices.len();
+        let mut oreja = None;
+        for k in 0..m {
+            let ip = indices[(k + m - 1) % m];
+            let ic = indices[k];
+            let inx = indices[(k + 1) % m];
+            let (a, b, c) = (puntos[ip], puntos[ic], puntos[inx]);
+            if orientacion(a, b, c) <= EPS {
+                continue; // esquina cóncava o recta: no puede ser oreja
+            }
+            let mut contiene_otro = false;
+            for &otro in &indices {
+                if otro == ip || otro == ic || otro == inx {
+                    continue;
+                }
+                if punto_en_triangulo(puntos[otro], a, b, c) {
+                    contiene_otro = true;
+                    break;
+                }
+            }
+            if !contiene_otro {
+                oreja = Some(k);
+                break;
+            }
+        }
+        let k = oreja.ok_or(ErrorContorno::NoTriangulable)?;
+        let m = indices.len();
+        triangulos.push([indices[(k + m - 1) % m], indices[k], indices[(k + 1) % m]]);
+        indices.remove(k);
+    }
+    triangulos.push([indices[0], indices[1], indices[2]]);
+    Ok(triangulos)
+}
+
+/// Convierte un contorno 2D (plano X/Y) en un sólido extruido en Z.
+///
+/// Devuelve una malla por cara pintable en este orden:
+/// `[tapa frontal, tapa trasera, lado 0, lado 1, ...]`.
+/// El grosor se reparte simétrico: de `-profundidad/2` a `+profundidad/2`.
+pub fn mallas_poligono(
+    contorno: &[[f32; 2]],
+    profundidad: f32,
+) -> Result<Vec<MallaDatos>, ErrorContorno> {
+    if !profundidad.is_finite() || profundidad <= 0.0 {
+        return Err(ErrorContorno::ProfundidadInvalida);
+    }
+    contorno_valido(contorno)?;
+
+    let puntos = normalizar_contorno(contorno);
+    let triangulos = triangular_normalizado(&puntos)?;
+    let z_frente = profundidad * 0.5;
+    let z_atras = -z_frente;
+
+    let (min, max) = limites_contorno(&puntos);
+    let ancho = (max[0] - min[0]).max(EPS);
+    let alto = (max[1] - min[1]).max(EPS);
+    let uv = |p: [f32; 2]| [(p[0] - min[0]) / ancho, (p[1] - min[1]) / alto];
+
+    // Tapa frontal: mira hacia +Z.
+    let mut frente = MallaDatos::vacia();
+    for p in &puntos {
+        frente.pos.push([p[0], p[1], z_frente]);
+        frente.uvs.push(uv(*p));
+        frente.normals.push([0.0, 0.0, 1.0]);
+    }
+    for t in &triangulos {
+        frente
+            .indices
+            .extend_from_slice(&[t[0] as u32, t[1] as u32, t[2] as u32]);
+    }
+
+    // Tapa trasera: mismo contorno, triángulos al revés para mirar a -Z.
+    let mut atras = MallaDatos::vacia();
+    for p in &puntos {
+        atras.pos.push([p[0], p[1], z_atras]);
+        atras.uvs.push(uv(*p));
+        atras.normals.push([0.0, 0.0, -1.0]);
+    }
+    for t in &triangulos {
+        atras
+            .indices
+            .extend_from_slice(&[t[0] as u32, t[2] as u32, t[1] as u32]);
+    }
+
+    let mut mallas = vec![frente, atras];
+
+    // Un lado por arista. En un contorno CCW, la normal exterior de la arista
+    // `a → b` es `(dy, -dx)` normalizado.
+    for i in 0..puntos.len() {
+        let j = (i + 1) % puntos.len();
+        let a = puntos[i];
+        let b = puntos[j];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let largo = (dx * dx + dy * dy).sqrt().max(EPS);
+        let normal = [dy / largo, -dx / largo, 0.0];
+        mallas.push(MallaDatos {
+            pos: vec![
+                [a[0], a[1], z_frente],
+                [a[0], a[1], z_atras],
+                [b[0], b[1], z_atras],
+                [b[0], b[1], z_frente],
+            ],
+            uvs: vec![[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            normals: vec![normal; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+    }
+
+    Ok(mallas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +731,124 @@ mod tests {
         assert_eq!(m.pos[0], [-2.0, -1.0, 0.0]);
         assert_eq!(m.pos[2], [2.0, 1.0, 0.0]);
         assert_eq!(m.normals, vec![[0.0, 0.0, 1.0]; 4]);
+    }
+
+    // -- Polígonos extruidos ------------------------------------------------
+
+    fn cuadrado() -> Vec<[f32; 2]> {
+        vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+    }
+
+    /// Forma de "L": cóncava, pero sin lados cruzados.
+    fn ele() -> Vec<[f32; 2]> {
+        vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ]
+    }
+
+    #[test]
+    fn el_contorno_cuadrado_es_valido_y_tiene_area() {
+        assert_eq!(contorno_valido(&cuadrado()), Ok(()));
+        assert!((area_firmada(&cuadrado()) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn limpiar_quita_repetidos_y_colineales() {
+        let limpio = limpiar_contorno(&[
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+        ]);
+        assert_eq!(limpio, vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]);
+    }
+
+    #[test]
+    fn normalizar_deja_el_contorno_en_sentido_antihorario() {
+        let mut al_reves = cuadrado();
+        al_reves.reverse();
+        assert!(area_firmada(&al_reves) < 0.0);
+        assert!(area_firmada(&normalizar_contorno(&al_reves)) > 0.0);
+    }
+
+    #[test]
+    fn rechaza_contornos_invalidos() {
+        assert_eq!(
+            contorno_valido(&[[0.0, 0.0], [1.0, 0.0]]),
+            Err(ErrorContorno::MuyPocosPuntos)
+        );
+        assert_eq!(
+            contorno_valido(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
+            Err(ErrorContorno::MuyPocosPuntos)
+        );
+        // Este contorno tiene área, pero un lado cruza a otro.
+        let cruzado = [[0.0, 0.0], [3.0, 0.0], [3.0, 2.0], [1.0, -1.0], [1.0, 2.0]];
+        assert_eq!(
+            contorno_valido(&cruzado),
+            Err(ErrorContorno::Autointersectado)
+        );
+    }
+
+    #[test]
+    fn el_cuadrado_se_triangula_en_dos_triangulos() {
+        assert_eq!(triangular_contorno(&cuadrado()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn la_ele_se_triangula_en_cuatro_triangulos() {
+        assert_eq!(triangular_contorno(&ele()).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn el_poligono_tiene_dos_tapas_y_un_lado_por_arista() {
+        let mallas = mallas_poligono(&ele(), 1.0).unwrap();
+        assert_eq!(mallas.len(), 2 + 6);
+        for m in &mallas {
+            validar(m, "polígono en L");
+        }
+    }
+
+    #[test]
+    fn las_normales_del_poligono_apuntan_hacia_afuera() {
+        let mallas = mallas_poligono(&cuadrado(), 1.0).unwrap();
+        assert_eq!(mallas[0].normals[0], [0.0, 0.0, 1.0]);
+        assert_eq!(mallas[1].normals[0], [0.0, 0.0, -1.0]);
+        // Primer lado (abajo, de izquierda a derecha): debe mirar a -Y.
+        assert_eq!(mallas[2].normals[0], [0.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn el_grosor_reparte_la_profundidad_alrededor_del_plano() {
+        let mallas = mallas_poligono(&cuadrado(), 2.0).unwrap();
+        for z in mallas[0].pos.iter().map(|p| p[2]) {
+            assert!((z - 1.0).abs() < 1e-6);
+        }
+        for z in mallas[1].pos.iter().map(|p| p[2]) {
+            assert!((z + 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn rechaza_grosor_invalido() {
+        assert_eq!(
+            mallas_poligono(&cuadrado(), 0.0).unwrap_err(),
+            ErrorContorno::ProfundidadInvalida
+        );
+        assert_eq!(
+            mallas_poligono(&cuadrado(), -1.0).unwrap_err(),
+            ErrorContorno::ProfundidadInvalida
+        );
+    }
+
+    #[test]
+    fn el_centro_es_el_centro_del_rectangulo_que_envuelve() {
+        assert_eq!(centro_contorno(&ele()), [1.0, 1.0]);
     }
 }
