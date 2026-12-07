@@ -385,12 +385,24 @@ impl FormaData {
         }
     }
 
+    /// ¿El polígono no tiene grosor y por tanto es un plano?
+    ///
+    /// Un plano tiene una sola cara pintable y se ve por los dos lados; un
+    /// polígono con grosor tiene tapa frontal, tapa trasera y un lado por
+    /// arista.
+    pub fn poligono_plano(&self) -> bool {
+        self.tipo == FormaTipo::Poligono && self.poligono_profundidad <= 0.0
+    }
+
     /// Cantidad de caras pintables.
     ///
     /// En un polígono depende del contorno: tapa frontal + tapa trasera + un
-    /// lado por cada arista. En el resto de formas es un número fijo.
+    /// lado por cada arista, o una sola cara si no tiene grosor. En el resto
+    /// de formas es un número fijo.
     pub fn num_caras(&self) -> usize {
-        if self.tipo == FormaTipo::Poligono {
+        if self.poligono_plano() {
+            1
+        } else if self.tipo == FormaTipo::Poligono {
             2 + self.poligono_puntos.len()
         } else {
             face_count(self.tipo)
@@ -708,6 +720,29 @@ mod tests {
         f.refrescar_poligono(8);
         assert_eq!(f.pixeles.len(), 6);
         assert!(f.cara_sel < f.pixeles.len());
+    }
+
+    #[test]
+    fn el_poligono_sin_grosor_tiene_una_sola_cara() {
+        let mut f =
+            FormaData::nuevo_poligono(contorno_cuadrado_por_defecto(), 0.0, 8, "plano".into());
+        assert!(f.poligono_plano());
+        assert_eq!(f.num_caras(), 1);
+        assert_eq!(f.pixeles.len(), 1);
+        assert_eq!(mallas_forma(&f).unwrap().len(), 1);
+
+        // Al darle grosor vuelven las 2 tapas y los 4 lados.
+        f.poligono_profundidad = 1.0;
+        f.refrescar_poligono(8);
+        assert!(!f.poligono_plano());
+        assert_eq!(f.pixeles.len(), 6);
+        assert_eq!(mallas_forma(&f).unwrap().len(), 6);
+
+        // Y al quitarlo otra vez se queda solo la cara del plano.
+        f.poligono_profundidad = 0.0;
+        f.refrescar_poligono(8);
+        assert_eq!(f.pixeles.len(), 1);
+        assert_eq!(f.cara_sel, 0);
     }
 
     #[test]

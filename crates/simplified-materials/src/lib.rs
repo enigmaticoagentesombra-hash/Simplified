@@ -59,6 +59,11 @@ void main() {
     }
 
     vec3 n = normalize(v_normal);
+    // Los planos (y el polígono sin grosor) se ven por los dos lados. Al mirar
+    // la cara trasera se invierte la normal para que la luz no la deje negra.
+    if (!gl_FrontFacing) {
+        n = -n;
+    }
     vec3 hacia_luz = normalize(u_camara - v_pos);
     float lambert = clamp(dot(hacia_luz, n), 0.0, 1.0);
 

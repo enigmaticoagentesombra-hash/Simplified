@@ -757,7 +757,7 @@ impl Renderer {
                 mallas,
                 texturas,
                 revision: forma.revision,
-                descartar_caras: forma.tipo == FormaTipo::Plano,
+                descartar_caras: forma.tipo == FormaTipo::Plano || forma.poligono_plano(),
             });
         }
         Ok(())

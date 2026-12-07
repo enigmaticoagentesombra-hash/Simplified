@@ -876,7 +876,7 @@ const TEXTS: [Texts; 3] = [
         cerrar_contorno: "Cerrar contorno",
         deshacer_punto: "Deshacer punto",
         listo: "Listo",
-        dibuja_poligono: "Dibuja una silueta plana y dale grosor para convertirla en 3D.",
+        dibuja_poligono: "Dibuja una silueta. Con grosor 0 se queda como plano; con grosor se vuelve 3D.",
         contorno_invalido: "El contorno no es válido",
         borrador: "borrador",
     },
@@ -981,7 +981,7 @@ const TEXTS: [Texts; 3] = [
         cerrar_contorno: "Close outline",
         deshacer_punto: "Undo point",
         listo: "Done",
-        dibuja_poligono: "Draw a flat outline and give it thickness to turn it into 3D.",
+        dibuja_poligono: "Draw a silhouette. Thickness 0 keeps it flat; add thickness to make it 3D.",
         contorno_invalido: "The outline is not valid",
         borrador: "draft",
     },
@@ -1086,7 +1086,7 @@ const TEXTS: [Texts; 3] = [
         cerrar_contorno: "Fermer le contour",
         deshacer_punto: "Annuler le point",
         listo: "Terminé",
-        dibuja_poligono: "Dessinez un contour plat et donnez-lui de l'épaisseur pour le passer en 3D.",
+        dibuja_poligono: "Dessinez une silhouette. Une épaisseur de 0 la laisse plate ; ajoutez de l'épaisseur pour la passer en 3D.",
         contorno_invalido: "Le contour n'est pas valide",
         borrador: "brouillon",
     },
@@ -2105,13 +2105,26 @@ impl UiApp {
     /// Una fila de parámetro numérico: etiqueta, botón −, campo editable y
     /// botón +. Devuelve `true` si el valor cambió.
     fn param_f32(&mut self, ui: &mut egui::Ui, etiqueta: &str, valor: &mut f32) -> bool {
+        self.param_f32_rango(ui, etiqueta, valor, 0.1)
+    }
+
+    /// Igual que [`Self::param_f32`], pero con un mínimo distinto de `0.1`.
+    ///
+    /// El grosor del polígono usa mínimo `0.0`: con 0 el contorno queda plano.
+    fn param_f32_rango(
+        &mut self,
+        ui: &mut egui::Ui,
+        etiqueta: &str,
+        valor: &mut f32,
+        minimo: f32,
+    ) -> bool {
         let antes = *valor;
         ui.horizontal(|ui| {
             ui.label(etiqueta);
             if self.btn_repeat(ui, "−") {
-                *valor = (*valor - 0.1).max(0.1);
+                *valor = (*valor - 0.1).max(minimo);
             }
-            ui.add(egui::DragValue::new(valor).speed(0.05).range(0.1..=5.0));
+            ui.add(egui::DragValue::new(valor).speed(0.05).range(minimo..=5.0));
             if self.btn_repeat(ui, "+") {
                 *valor = (*valor + 0.1).min(5.0);
             }
@@ -3259,7 +3272,7 @@ impl UiApp {
                 ui.add_space(4.0);
                 self.resumen_contorno(ui, borrador.puntos.len());
 
-                self.param_f32(ui, self.tx().grosor, &mut borrador.profundidad);
+                self.param_f32_rango(ui, self.tx().grosor, &mut borrador.profundidad, 0.0);
 
                 self.fila_ajuste(ui);
 
@@ -3346,7 +3359,7 @@ impl UiApp {
                 ui.add_space(4.0);
                 self.resumen_contorno(ui, visibles.len());
 
-                if self.param_f32(ui, self.tx().grosor, &mut profundidad) {
+                if self.param_f32_rango(ui, self.tx().grosor, &mut profundidad, 0.0) {
                     cambio = true;
                 }
                 if self.param_f32(ui, self.tx().escala, &mut escala) {
@@ -4279,5 +4292,37 @@ mod tests {
         app.confirmar_poligono(&mut state);
         dibujar(&mut app, &mut state);
         assert_eq!(state.formas.len(), 2);
+
+        // Grosor 0: el editor debe seguir dibujándose y quedar una sola cara.
+        let ultima = state.formas.len() - 1;
+        state.formas[ultima].poligono_profundidad = 0.0;
+        state.formas[ultima].refrescar_poligono(8);
+        dibujar(&mut app, &mut state);
+        assert_eq!(state.formas[ultima].pixeles.len(), 1);
+    }
+
+    #[test]
+    fn un_poligono_sin_grosor_se_confirma_como_plano() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+
+        app.crear_borrador_poligono(&mut state);
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            b.profundidad = 0.0;
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+
+        let forma = state.formas.last().unwrap();
+        assert!(forma.poligono_plano());
+        assert_eq!(forma.num_caras(), 1);
+        assert_eq!(forma.pixeles.len(), 1);
+        assert_eq!(
+            simplified_core::mallas_forma(forma).unwrap().len(),
+            1,
+            "un plano no tiene lados"
+        );
     }
 }

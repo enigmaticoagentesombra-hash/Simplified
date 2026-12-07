@@ -407,7 +407,7 @@ pub fn exportar_glb(proyecto: &ProjectData, path: &Path) -> Result<String, Strin
                         forma.material,
                         forma.transparencia,
                     )?;
-                    if forma.tipo == FormaTipo::Plano {
+                    if forma.tipo == FormaTipo::Plano || forma.poligono_plano() {
                         materials[mat]["doubleSided"] = serde_json::json!(true);
                     }
                     let mut prim = add_primitive_gltf(
@@ -910,6 +910,53 @@ mod tests {
         assert_eq!(p.poligono_puntos.len(), 6);
         assert!((p.poligono_profundidad - 1.5).abs() < 1e-6);
         assert_eq!(p.pixeles.len(), 8);
+    }
+
+    #[test]
+    fn un_poligono_sin_grosor_se_exporta_como_plano_de_doble_cara() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.formas[0] = FormaData::nuevo_poligono(
+            vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+            0.0,
+            8,
+            "Plano".into(),
+        );
+
+        let plano = ruta("poligono_plano.glb");
+        exportar_glb(&proyecto, &plano).expect("exportar_glb plano");
+        let root = json_de_glb(&plano);
+        assert_eq!(
+            root["meshes"][0]["primitives"].as_array().unwrap().len(),
+            1,
+            "un plano no tiene lados"
+        );
+        assert!(
+            root["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["doubleSided"].as_bool() == Some(true)),
+            "el plano debe verse por los dos lados"
+        );
+
+        let data = importar_glb(&plano).expect("importar_glb plano");
+        assert_eq!(data.formas[0].pixeles.len(), 1);
+
+        // Con grosor vuelve a ser un sólido de 6 caras y sin doble cara.
+        proyecto.formas[0].poligono_profundidad = 1.0;
+        proyecto.formas[0].refrescar_poligono(8);
+        let solido = ruta("poligono_solido.glb");
+        exportar_glb(&proyecto, &solido).expect("exportar_glb sólido");
+        let root = json_de_glb(&solido);
+        assert_eq!(root["meshes"][0]["primitives"].as_array().unwrap().len(), 6);
+        assert!(
+            root["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["doubleSided"].as_bool() != Some(true)),
+            "un sólido no necesita doble cara"
+        );
     }
 
     #[test]

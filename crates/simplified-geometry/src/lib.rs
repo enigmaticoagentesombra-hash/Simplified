@@ -326,7 +326,7 @@ pub enum ErrorContorno {
     AreaCero,
     /// Dos lados se cruzan; el contorno no es una silueta válida.
     Autointersectado,
-    /// El grosor debe ser mayor que cero.
+    /// El grosor no puede ser negativo (0 crea un plano sin volumen).
     ProfundidadInvalida,
     /// El contorno es válido pero la triangulación no encontró una oreja.
     NoTriangulable,
@@ -338,7 +338,7 @@ impl std::fmt::Display for ErrorContorno {
             ErrorContorno::MuyPocosPuntos => "El contorno necesita al menos 3 puntos distintos",
             ErrorContorno::AreaCero => "El contorno no tiene superficie",
             ErrorContorno::Autointersectado => "El contorno se cruza a sí mismo",
-            ErrorContorno::ProfundidadInvalida => "El grosor debe ser mayor que 0",
+            ErrorContorno::ProfundidadInvalida => "El grosor no puede ser negativo",
             ErrorContorno::NoTriangulable => "El contorno no se pudo triangular",
         };
         f.write_str(texto)
@@ -579,11 +579,12 @@ fn triangular_normalizado(puntos: &[[f32; 2]]) -> Result<Vec<[usize; 3]>, ErrorC
 /// Devuelve una malla por cara pintable en este orden:
 /// `[tapa frontal, tapa trasera, lado 0, lado 1, ...]`.
 /// El grosor se reparte simétrico: de `-profundidad/2` a `+profundidad/2`.
+/// Con grosor `0.0` no hay volumen: devuelve solo la tapa frontal como plano.
 pub fn mallas_poligono(
     contorno: &[[f32; 2]],
     profundidad: f32,
 ) -> Result<Vec<MallaDatos>, ErrorContorno> {
-    if !profundidad.is_finite() || profundidad <= 0.0 {
+    if !profundidad.is_finite() || profundidad < 0.0 {
         return Err(ErrorContorno::ProfundidadInvalida);
     }
     contorno_valido(contorno)?;
@@ -591,7 +592,6 @@ pub fn mallas_poligono(
     let puntos = normalizar_contorno(contorno);
     let triangulos = triangular_normalizado(&puntos)?;
     let z_frente = profundidad * 0.5;
-    let z_atras = -z_frente;
 
     let (min, max) = limites_contorno(&puntos);
     let ancho = (max[0] - min[0]).max(EPS);
@@ -610,6 +610,14 @@ pub fn mallas_poligono(
             .indices
             .extend_from_slice(&[t[0] as u32, t[1] as u32, t[2] as u32]);
     }
+
+    // Sin grosor la tapa frontal es todo el objeto: un plano. El visor lo
+    // dibuja por ambos lados y el GLB lo marca como `doubleSided`.
+    if profundidad == 0.0 {
+        return Ok(vec![frente]);
+    }
+
+    let z_atras = -z_frente;
 
     // Tapa trasera: mismo contorno, triángulos al revés para mirar a -Z.
     let mut atras = MallaDatos::vacia();
@@ -836,11 +844,17 @@ mod tests {
     }
 
     #[test]
-    fn rechaza_grosor_invalido() {
-        assert_eq!(
-            mallas_poligono(&cuadrado(), 0.0).unwrap_err(),
-            ErrorContorno::ProfundidadInvalida
-        );
+    fn el_poligono_sin_grosor_es_un_plano_de_una_sola_cara() {
+        let mallas = mallas_poligono(&ele(), 0.0).unwrap();
+        assert_eq!(mallas.len(), 1);
+        validar(&mallas[0], "plano en L");
+        // Sin grosor, todos los vértices quedan en Z = 0.
+        assert!(mallas[0].pos.iter().all(|p| p[2] == 0.0));
+        assert_eq!(mallas[0].indices.len() / 3, 4, "la L son 4 triángulos");
+    }
+
+    #[test]
+    fn rechaza_grosor_negativo() {
         assert_eq!(
             mallas_poligono(&cuadrado(), -1.0).unwrap_err(),
             ErrorContorno::ProfundidadInvalida
