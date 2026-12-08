@@ -301,12 +301,14 @@ impl SharedState {
     /// el orden actual (el de la Z) y deja la capa del fondo en Z = 0.
     fn reapilar_capas(&mut self, g: usize) {
         let capas = self.capas_ordenadas(g);
+        self.repartir_capas(g, &capas);
+    }
+
+    /// Coloca `capas` (de fondo a frente) en Z uniforme dentro del plano `g`.
+    fn repartir_capas(&mut self, g: usize, capas: &[usize]) {
         let paso = self.paso_capa(g);
         for (orden, &i) in capas.iter().enumerate() {
-            let z = orden as f32 * paso;
-            if (self.formas[i].posicion[2] - z).abs() > 1e-6 {
-                self.formas[i].posicion[2] = z;
-            }
+            self.formas[i].posicion[2] = orden as f32 * paso;
         }
         self.dirty = true;
     }
@@ -335,12 +337,8 @@ impl SharedState {
             pos - 1
         };
         capas.swap(pos, destino);
-        let paso = self.paso_capa(g);
-        for (orden, &capa) in capas.iter().enumerate() {
-            self.formas[capa].posicion[2] = orden as f32 * paso;
-        }
+        self.repartir_capas(g, &capas);
         self.shape_dirty = true;
-        self.dirty = true;
         true
     }
 
@@ -362,11 +360,7 @@ impl SharedState {
         let Some(forma) = self.formas.get_mut(i) else {
             return false;
         };
-        for cara in &mut forma.pixeles {
-            for px in cara.as_chunks_mut::<4>().0 {
-                px.copy_from_slice(&color);
-            }
-        }
+        rellenar_pixeles(forma, color);
         forma.revision = forma.revision.wrapping_add(1);
         self.shape_dirty = true;
         self.dirty = true;
@@ -821,6 +815,21 @@ enum BorradoPendiente {
     Grupo(usize),
     Capa(usize),
     Plano(usize),
+}
+
+/// Botón de una capa que se pulsó en la lista de planos.
+///
+/// La lista solo dibuja; las acciones se aplican después, fuera del bucle,
+/// para no tocar `state` mientras se recorre.
+#[derive(Clone, Copy)]
+enum AccionCapa {
+    Subir,
+    Bajar,
+    Alternar,
+    Editar,
+    Rellenar,
+    Duplicar,
+    Borrar,
 }
 
 /// Modo del diálogo de archivos.
@@ -1636,6 +1645,51 @@ const PASO_ESCALA: f32 = 0.10;
 /// Separación en Z entre capas de un mismo plano. Un valor pequeño evita que
 /// se vean como una sola imagen, pero deja sitio a muchas capas.
 const PASO_CAPA: f32 = 0.02;
+
+/// Suma un paso de posición/rotación y redondea a un decimal, para que los
+/// clics de − / + no acumulen errores de coma flotante.
+fn paso_un_decimal(valor: f32, delta: f32) -> f32 {
+    ((valor + delta) * 10.0).round() / 10.0
+}
+
+/// Igual que [`paso_un_decimal`], pero para la escala (dos decimales).
+fn paso_dos_decimales(valor: f32, delta: f32) -> f32 {
+    ((valor + delta) * 100.0).round() / 100.0
+}
+
+/// Dibuja una muestra de color clicable. La usan la paleta y la lista de
+/// capas, que comparten el mismo aspecto.
+fn muestra_color(ui: &mut egui::Ui, color: [u8; 4], lado: f32) -> egui::Response {
+    let (id, rect) = ui.allocate_space(egui::vec2(lado, lado));
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        2.0,
+        egui::Color32::from_rgb(color[0], color[1], color[2]),
+    );
+    ui.painter()
+        .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, BORDE));
+    resp
+}
+
+/// Rellena todas las caras de una forma con un color sólido.
+fn rellenar_pixeles(forma: &mut FormaData, color: [u8; 4]) {
+    for cara in &mut forma.pixeles {
+        for px in cara.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&color);
+        }
+    }
+}
+
+/// Color de la primera cara de una forma, para las muestras de la lista.
+fn color_de_forma(forma: &FormaData) -> [u8; 4] {
+    forma
+        .pixeles
+        .first()
+        .and_then(|p| p.get(0..4))
+        .map(|p| [p[0], p[1], p[2], 255])
+        .unwrap_or([255, 255, 255, 255])
+}
 
 /// Polígono que se está dibujando. Todavía no forma parte del proyecto: si el
 /// usuario cancela, desaparece sin dejar rastro en el historial.
@@ -2521,6 +2575,80 @@ impl UiApp {
         *valor != antes
     }
 
+    /// Fila de posición (X/Y/Z) con botones − / +.
+    fn ui_posicion(&mut self, ui: &mut egui::Ui, posicion: &mut [f32; 3]) {
+        subencabezado(ui, self.tx().posicion);
+        let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+        ui.horizontal(|ui| {
+            for (eje, valor) in posicion.iter_mut().enumerate() {
+                ui.label(etiquetas[eje]);
+                if self.btn_repeat(ui, "−") {
+                    *valor = paso_un_decimal(*valor, -PASO_POSICION);
+                }
+                ui.add(egui::DragValue::new(valor).speed(0.05).range(-10.0..=10.0));
+                if self.btn_repeat(ui, "+") {
+                    *valor = paso_un_decimal(*valor, PASO_POSICION);
+                }
+            }
+        });
+    }
+
+    /// Fila de rotación en grados (se guarda en radianes). Devuelve si cambió.
+    fn ui_rotacion(&mut self, ui: &mut egui::Ui, rotacion: &mut [f32; 3]) -> bool {
+        subencabezado(ui, self.tx().rotacion);
+        let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+        let mut grados = [
+            rotacion[0].to_degrees(),
+            rotacion[1].to_degrees(),
+            rotacion[2].to_degrees(),
+        ];
+        let antes = grados;
+        ui.horizontal(|ui| {
+            for (eje, valor) in grados.iter_mut().enumerate() {
+                ui.label(etiquetas[eje]);
+                if self.btn_repeat(ui, "−") {
+                    *valor = paso_un_decimal(*valor, -PASO_ROTACION);
+                }
+                ui.add(
+                    egui::DragValue::new(valor)
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                if self.btn_repeat(ui, "+") {
+                    *valor = paso_un_decimal(*valor, PASO_ROTACION);
+                }
+            }
+        });
+        if grados == antes {
+            return false;
+        }
+        for (destino, valor) in rotacion.iter_mut().zip(grados) {
+            *destino = valor.to_radians();
+        }
+        true
+    }
+
+    /// Fila de escala (X/Y/Z). Devuelve si cambió.
+    fn ui_escala(&mut self, ui: &mut egui::Ui, escala: &mut [f32; 3]) -> bool {
+        subencabezado(ui, self.tx().escala);
+        let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+        let antes = *escala;
+        ui.horizontal(|ui| {
+            for (eje, valor) in escala.iter_mut().enumerate() {
+                ui.label(etiquetas[eje]);
+                if self.btn_repeat(ui, "−") {
+                    *valor = paso_dos_decimales(*valor, -PASO_ESCALA);
+                }
+                ui.add(egui::DragValue::new(valor).speed(0.01).range(0.1..=10.0));
+                if self.btn_repeat(ui, "+") {
+                    *valor = paso_dos_decimales(*valor, PASO_ESCALA);
+                }
+            }
+        });
+        *escala != antes
+    }
+
     fn ui_lienzo(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
@@ -3003,110 +3131,12 @@ impl UiApp {
                 ui.separator();
 
                 // Posición
-                subencabezado(ui, self.tx().posicion);
-                ui.horizontal(|ui| {
-                    let change = |v: &mut f32, delta: f32| {
-                        *v = ((*v + delta) * 10.0).round() / 10.0;
-                    };
-                    ui.label(self.tx().x);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[0], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut forma.posicion[0])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[0], PASO_POSICION);
-                    }
-                    ui.label(self.tx().y);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[1], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut forma.posicion[1])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[1], PASO_POSICION);
-                    }
-                    ui.label(self.tx().z);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut forma.posicion[2], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut forma.posicion[2])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut forma.posicion[2], PASO_POSICION);
-                    }
-                });
+                self.ui_posicion(ui, &mut forma.posicion);
 
                 ui.separator();
 
                 // Rotación (grados en UI, radianes internos)
-                subencabezado(ui, self.tx().rotacion);
-                let mut rot_deg = [
-                    forma.rotacion[0].to_degrees(),
-                    forma.rotacion[1].to_degrees(),
-                    forma.rotacion[2].to_degrees(),
-                ];
-                let old_rot = rot_deg;
-                ui.horizontal(|ui| {
-                    let change = |v: &mut f32, delta: f32| {
-                        *v = ((*v + delta) * 10.0).round() / 10.0;
-                    };
-                    ui.label(self.tx().x);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[0], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[0])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[0], PASO_ROTACION);
-                    }
-                    ui.label(self.tx().y);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[1], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[1])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[1], PASO_ROTACION);
-                    }
-                    ui.label(self.tx().z);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[2], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[2])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[2], PASO_ROTACION);
-                    }
-                });
-                if rot_deg != old_rot {
-                    forma.rotacion = [
-                        rot_deg[0].to_radians(),
-                        rot_deg[1].to_radians(),
-                        rot_deg[2].to_radians(),
-                    ];
-                }
+                self.ui_rotacion(ui, &mut forma.rotacion);
 
                 ui.separator();
 
@@ -3276,158 +3306,18 @@ impl UiApp {
                 ui.label(self.tx().bloquear_direccion);
 
                 // Posición del grupo
-                subencabezado(ui, self.tx().posicion);
-                ui.horizontal(|ui| {
-                    let change =
-                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
-                    ui.label(self.tx().x);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[0], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.posicion[0])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[0], PASO_POSICION);
-                    }
-                    ui.label(self.tx().y);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[1], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.posicion[1])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[1], PASO_POSICION);
-                    }
-                    ui.label(self.tx().z);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.posicion[2], -PASO_POSICION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.posicion[2])
-                            .speed(0.05)
-                            .range(-10.0..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.posicion[2], PASO_POSICION);
-                    }
-                });
+                self.ui_posicion(ui, &mut grupo.posicion);
 
                 ui.separator();
 
                 // Rotación del grupo (grados)
-                subencabezado(ui, self.tx().rotacion);
-                let mut rot_deg = [
-                    grupo.rotacion[0].to_degrees(),
-                    grupo.rotacion[1].to_degrees(),
-                    grupo.rotacion[2].to_degrees(),
-                ];
-                let old_rot = rot_deg;
-                ui.horizontal(|ui| {
-                    let change = |v: &mut f32, delta: f32| {
-                        *v = ((*v + delta) * 10.0).round() / 10.0;
-                    };
-                    ui.label(self.tx().x);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[0], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[0])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[0], PASO_ROTACION);
-                    }
-                    ui.label(self.tx().y);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[1], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[1])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[1], PASO_ROTACION);
-                    }
-                    ui.label(self.tx().z);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut rot_deg[2], -PASO_ROTACION);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut rot_deg[2])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut rot_deg[2], PASO_ROTACION);
-                    }
-                });
-                if rot_deg != old_rot {
-                    grupo.rotacion = [
-                        rot_deg[0].to_radians(),
-                        rot_deg[1].to_radians(),
-                        rot_deg[2].to_radians(),
-                    ];
-                    state.dirty = true;
-                }
+                let rot_cambiada = self.ui_rotacion(ui, &mut grupo.rotacion);
 
                 ui.separator();
 
                 // Escala del grupo
-                subencabezado(ui, self.tx().escala);
-                let old_escala = grupo.escala;
-                ui.horizontal(|ui| {
-                    let change = |v: &mut f32, delta: f32| {
-                        *v = ((*v + delta) * 100.0).round() / 100.0;
-                    };
-                    ui.label(self.tx().x);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[0], -PASO_ESCALA);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.escala[0])
-                            .speed(0.01)
-                            .range(0.1..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[0], PASO_ESCALA);
-                    }
-                    ui.label(self.tx().y);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[1], -PASO_ESCALA);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.escala[1])
-                            .speed(0.01)
-                            .range(0.1..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[1], PASO_ESCALA);
-                    }
-                    ui.label(self.tx().z);
-                    if self.btn_repeat(ui, "−") {
-                        change(&mut grupo.escala[2], -PASO_ESCALA);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut grupo.escala[2])
-                            .speed(0.01)
-                            .range(0.1..=10.0),
-                    );
-                    if self.btn_repeat(ui, "+") {
-                        change(&mut grupo.escala[2], PASO_ESCALA);
-                    }
-                });
-                if grupo.escala != old_escala {
+                let escala_cambiada = self.ui_escala(ui, &mut grupo.escala);
+                if rot_cambiada || escala_cambiada {
                     state.dirty = true;
                 }
 
@@ -3555,238 +3445,164 @@ impl UiApp {
                     return;
                 }
 
-                // Nombre y transformación del plano (se aplica a sus capas).
-                encabezado(ui, &state.grupos[g].nombre.clone());
-                ui.horizontal(|ui| {
-                    ui.label(self.tx().nombre);
-                    ui.text_edit_singleline(&mut state.grupos[g].nombre);
-                });
-
-                subencabezado(ui, self.tx().posicion);
-                ui.horizontal(|ui| {
-                    let change =
-                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
-                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
-                    for (eje, valor) in state.grupos[g].posicion.iter_mut().enumerate() {
-                        ui.label(etiquetas[eje]);
-                        if self.btn_repeat(ui, "−") {
-                            change(valor, -PASO_POSICION);
-                        }
-                        ui.add(egui::DragValue::new(valor).speed(0.05).range(-10.0..=10.0));
-                        if self.btn_repeat(ui, "+") {
-                            change(valor, PASO_POSICION);
-                        }
-                    }
-                });
-
-                subencabezado(ui, self.tx().rotacion);
-                let mut rot_deg = [
-                    state.grupos[g].rotacion[0].to_degrees(),
-                    state.grupos[g].rotacion[1].to_degrees(),
-                    state.grupos[g].rotacion[2].to_degrees(),
-                ];
-                let old_rot = rot_deg;
-                ui.horizontal(|ui| {
-                    let change =
-                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
-                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
-                    for (eje, valor) in rot_deg.iter_mut().enumerate() {
-                        ui.label(etiquetas[eje]);
-                        if self.btn_repeat(ui, "−") {
-                            change(valor, -PASO_ROTACION);
-                        }
-                        ui.add(
-                            egui::DragValue::new(valor)
-                                .speed(0.5)
-                                .range(-180.0..=180.0)
-                                .suffix("°"),
-                        );
-                        if self.btn_repeat(ui, "+") {
-                            change(valor, PASO_ROTACION);
-                        }
-                    }
-                });
-                if rot_deg != old_rot {
-                    state.grupos[g].rotacion = [
-                        rot_deg[0].to_radians(),
-                        rot_deg[1].to_radians(),
-                        rot_deg[2].to_radians(),
-                    ];
-                    state.dirty = true;
-                }
-
-                subencabezado(ui, self.tx().escala);
-                let old_escala = state.grupos[g].escala;
-                ui.horizontal(|ui| {
-                    let change =
-                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 100.0).round() / 100.0;
-                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
-                    for (eje, valor) in state.grupos[g].escala.iter_mut().enumerate() {
-                        ui.label(etiquetas[eje]);
-                        if self.btn_repeat(ui, "−") {
-                            change(valor, -PASO_ESCALA);
-                        }
-                        ui.add(egui::DragValue::new(valor).speed(0.01).range(0.1..=10.0));
-                        if self.btn_repeat(ui, "+") {
-                            change(valor, PASO_ESCALA);
-                        }
-                    }
-                });
-                if state.grupos[g].escala[2] != old_escala[2] {
-                    // La separación se mide en el mundo: al cambiar la escala
-                    // Z hay que repartir las capas otra vez.
-                    state.reapilar_capas(g);
-                }
-                if state.grupos[g].escala != old_escala {
-                    state.dirty = true;
-                }
-
+                self.ui_datos_plano(ui, state, g);
                 ui.separator();
-                subencabezado(ui, self.tx().color);
-                ui.horizontal_wrapped(|ui| {
-                    // Muestra grande del color actual, para saber con qué se
-                    // van a rellenar las capas.
-                    let (_, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
-                    ui.painter().rect_filled(
-                        rect,
-                        2.0,
-                        egui::Color32::from_rgb(state.color[0], state.color[1], state.color[2]),
-                    );
+                self.ui_capas_plano(ui, state, g);
+            });
+    }
+
+    /// Nombre, transformación y color del plano seleccionado.
+    fn ui_datos_plano(&mut self, ui: &mut egui::Ui, state: &mut SharedState, g: usize) {
+        // El nombre se clona para no mantener prestado `state` mientras se
+        // dibuja el encabezado y se edita el propio nombre.
+        encabezado(ui, &state.grupos[g].nombre.clone());
+        ui.horizontal(|ui| {
+            ui.label(self.tx().nombre);
+            ui.text_edit_singleline(&mut state.grupos[g].nombre);
+        });
+
+        self.ui_posicion(ui, &mut state.grupos[g].posicion);
+        let rot_cambiada = self.ui_rotacion(ui, &mut state.grupos[g].rotacion);
+
+        let escala_z_antes = state.grupos[g].escala[2];
+        let escala_cambiada = self.ui_escala(ui, &mut state.grupos[g].escala);
+        if state.grupos[g].escala[2] != escala_z_antes {
+            // La separación se mide en el mundo: al cambiar la escala Z hay
+            // que repartir las capas otra vez.
+            state.reapilar_capas(g);
+        }
+        if rot_cambiada || escala_cambiada {
+            state.dirty = true;
+        }
+
+        ui.separator();
+        subencabezado(ui, self.tx().color);
+        ui.horizontal_wrapped(|ui| {
+            // Muestra grande del color actual, para saber con qué se van a
+            // rellenar las capas.
+            let actual = muestra_color(ui, state.color, 22.0);
+            ui.painter()
+                .rect_stroke(actual.rect, 2.0, egui::Stroke::new(2.0_f32, ACENTO));
+            for &c in &state.paleta {
+                let resp = muestra_color(ui, c, 22.0);
+                if state.color == c {
                     ui.painter()
-                        .rect_stroke(rect, 2.0, egui::Stroke::new(2.0_f32, ACENTO));
-                    for &c in &state.paleta {
-                        let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
-                        let (id, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
-                        let resp = ui.interact(rect, id, egui::Sense::click());
-                        ui.painter().rect_filled(rect, 2.0, color);
-                        let borde = if state.color == c { ACENTO } else { BORDE };
-                        ui.painter()
-                            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, borde));
-                        if resp.clicked() {
-                            state.color = c;
-                        }
-                    }
-                });
+                        .rect_stroke(resp.rect, 2.0, egui::Stroke::new(1.0_f32, ACENTO));
+                }
+                if resp.clicked() {
+                    state.color = c;
+                }
+            }
+        });
+    }
 
-                ui.separator();
-                subencabezado(ui, self.tx().capas);
-                // Se muestran de arriba (frente) a abajo (fondo), como en un
-                // programa de dibujo por capas.
-                let mut capas = state.capas_ordenadas(g);
-                capas.reverse();
-                if capas.is_empty() {
-                    ui.label(self.tx().ninguno);
+    /// Lista de capas del plano, de frente (arriba) a fondo (abajo).
+    fn ui_capas_plano(&mut self, ui: &mut egui::Ui, state: &mut SharedState, g: usize) {
+        subencabezado(ui, self.tx().capas);
+        // Se muestran de arriba (frente) a abajo (fondo), como en un programa
+        // de dibujo por capas.
+        let mut capas = state.capas_ordenadas(g);
+        capas.reverse();
+        if capas.is_empty() {
+            ui.label(self.tx().ninguno);
+        }
+
+        let mut accion: Option<(AccionCapa, usize)> = None;
+        for &i in &capas {
+            let es_frente = capas.first() == Some(&i);
+            let es_fondo = capas.last() == Some(&i);
+            ui.horizontal(|ui| {
+                // La muestra lleva el color de la capa; al pulsarla pasa a ser
+                // el color de relleno.
+                let color = color_de_forma(&state.formas[i]);
+                if muestra_color(ui, color, 18.0).clicked() {
+                    state.color = color;
                 }
-                let mut editar: Option<usize> = None;
-                let mut borrar_capa: Option<usize> = None;
-                let mut rellenar: Option<usize> = None;
-                let mut duplicar: Option<usize> = None;
-                let mut subir: Option<usize> = None;
-                let mut bajar: Option<usize> = None;
-                let mut alternar: Option<usize> = None;
-                for &i in &capas {
-                    let es_frente = capas.first() == Some(&i);
-                    let es_fondo = capas.last() == Some(&i);
-                    ui.horizontal(|ui| {
-                        let c = state.formas[i]
-                            .pixeles
-                            .first()
-                            .and_then(|p| p.get(0..4))
-                            .map(|p| [p[0], p[1], p[2], 255])
-                            .unwrap_or([255, 255, 255, 255]);
-                        let (id, rect) = ui.allocate_space(egui::vec2(18.0, 18.0));
-                        let resp = ui.interact(rect, id, egui::Sense::click());
-                        ui.painter().rect_filled(
-                            rect,
-                            2.0,
-                            egui::Color32::from_rgb(c[0], c[1], c[2]),
-                        );
-                        ui.painter()
-                            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, BORDE));
-                        if resp.clicked() {
-                            state.color = c;
-                        }
-                        let nombre = if state.formas[i].oculta {
-                            egui::RichText::new(state.formas[i].nombre.clone()).weak()
-                        } else {
-                            egui::RichText::new(state.formas[i].nombre.clone())
-                        };
-                        if ui
-                            .selectable_label(state.forma_activa == i, nombre)
-                            .clicked()
-                        {
-                            state.forma_activa = i;
-                        }
-                        if ui
-                            .add_enabled(!es_frente, egui::Button::new("↑"))
-                            .on_hover_text(self.tx().subir)
-                            .clicked()
-                        {
-                            subir = Some(i);
-                        }
-                        if ui
-                            .add_enabled(!es_fondo, egui::Button::new("↓"))
-                            .on_hover_text(self.tx().bajar)
-                            .clicked()
-                        {
-                            bajar = Some(i);
-                        }
-                        let visibilidad = if state.formas[i].oculta {
-                            self.tx().mostrar
-                        } else {
-                            self.tx().ocultar
-                        };
-                        if ui.button(visibilidad).clicked() {
-                            alternar = Some(i);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        if ui.button(self.tx().editar_poligono).clicked() {
-                            editar = Some(i);
-                        }
-                        if ui.button(self.tx().rellenar).clicked() {
-                            rellenar = Some(i);
-                        }
-                        if ui.button(self.tx().duplicar).clicked() {
-                            duplicar = Some(i);
-                        }
-                        if ui.button("X").clicked() {
-                            borrar_capa = Some(i);
-                        }
-                    });
-                    ui.add_space(4.0);
+                let nombre = if state.formas[i].oculta {
+                    egui::RichText::new(state.formas[i].nombre.clone()).weak()
+                } else {
+                    egui::RichText::new(state.formas[i].nombre.clone())
+                };
+                if ui
+                    .selectable_label(state.forma_activa == i, nombre)
+                    .clicked()
+                {
+                    state.forma_activa = i;
                 }
-                if let Some(i) = subir {
+                if ui
+                    .add_enabled(!es_frente, egui::Button::new("↑"))
+                    .on_hover_text(self.tx().subir)
+                    .clicked()
+                {
+                    accion = Some((AccionCapa::Subir, i));
+                }
+                if ui
+                    .add_enabled(!es_fondo, egui::Button::new("↓"))
+                    .on_hover_text(self.tx().bajar)
+                    .clicked()
+                {
+                    accion = Some((AccionCapa::Bajar, i));
+                }
+                let visibilidad = if state.formas[i].oculta {
+                    self.tx().mostrar
+                } else {
+                    self.tx().ocultar
+                };
+                if ui.button(visibilidad).clicked() {
+                    accion = Some((AccionCapa::Alternar, i));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                if ui.button(self.tx().editar_poligono).clicked() {
+                    accion = Some((AccionCapa::Editar, i));
+                }
+                if ui.button(self.tx().rellenar).clicked() {
+                    accion = Some((AccionCapa::Rellenar, i));
+                }
+                if ui.button(self.tx().duplicar).clicked() {
+                    accion = Some((AccionCapa::Duplicar, i));
+                }
+                if ui.button("X").clicked() {
+                    accion = Some((AccionCapa::Borrar, i));
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some((accion, i)) = accion {
+            match accion {
+                AccionCapa::Subir => {
                     state.mover_capa(i, true);
                 }
-                if let Some(i) = bajar {
+                AccionCapa::Bajar => {
                     state.mover_capa(i, false);
                 }
-                if let Some(i) = alternar {
+                AccionCapa::Alternar => {
                     state.alternar_oculta(i);
                 }
-                if let Some(i) = duplicar {
-                    self.duplicar_capa(state, i);
-                }
-                if let Some(i) = rellenar {
-                    let color = state.color;
-                    state.rellenar_forma(i, color);
-                }
-                if let Some(i) = borrar_capa {
-                    self.borrado_pendiente = Some(BorradoPendiente::Capa(i));
-                }
-                if let Some(i) = editar {
+                AccionCapa::Editar => {
                     self.abrir_editor_poligono(state, i);
                     self.plano_sel = Some(g);
                     self.subtab = 3;
                 }
-
-                ui.add_space(8.0);
-                if boton_primario(ui, self.tx().anadir_capa).clicked() {
-                    self.crear_borrador_capa(state, g);
+                AccionCapa::Rellenar => {
+                    let color = state.color;
+                    state.rellenar_forma(i, color);
                 }
-            });
+                AccionCapa::Duplicar => {
+                    self.duplicar_capa(state, i);
+                }
+                AccionCapa::Borrar => {
+                    self.borrado_pendiente = Some(BorradoPendiente::Capa(i));
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        if boton_primario(ui, self.tx().anadir_capa).clicked() {
+            self.crear_borrador_capa(state, g);
+        }
     }
 
     // -- Extrusión: lista y editor de polígonos -----------------------------
@@ -3858,12 +3674,7 @@ impl UiApp {
             forma.grupo = Some(g);
             forma.posicion = [local_centro[0], local_centro[1], state.siguiente_z_capa(g)];
             // Cada capa nace rellena con el color elegido en el lienzo.
-            let color = state.color;
-            if let Some(cara) = forma.pixeles.first_mut() {
-                for px in cara.as_chunks_mut::<4>().0 {
-                    px.copy_from_slice(&color);
-                }
-            }
+            rellenar_pixeles(&mut forma, state.color);
             state.formas.push(forma);
             state.forma_activa = state.formas.len() - 1;
             state.reapilar_capas(g);
