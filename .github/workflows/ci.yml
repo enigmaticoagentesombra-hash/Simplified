@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS arm64 (`macos-latest`) sufre esperas muy largas por capacidad.
+        # El runner Intel es macOS estándar y compila y prueba el proyecto igual.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - name: Descargar el código
