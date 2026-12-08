@@ -252,10 +252,107 @@ impl SharedState {
             .map(|f| f.posicion[2])
             .fold(f32::NEG_INFINITY, f32::max);
         if max.is_finite() {
-            max + PASO_CAPA
+            max + self.paso_capa(g)
         } else {
             0.0
         }
+    }
+
+    /// Separación en Z local entre dos capas del plano `g`.
+    ///
+    /// Se divide por la escala Z del plano para que la separación en el mundo
+    /// siga siendo `PASO_CAPA`: si el plano se encoge, las capas se separan más
+    /// en local y no se solapan; si se agranda, se acercan en local sin
+    /// amontonarse en el mundo. Así el visor no parpadea (*z-fighting*).
+    fn paso_capa(&self, g: usize) -> f32 {
+        let escala_z = self
+            .grupos
+            .get(g)
+            .map(|grupo| grupo.escala[2].abs())
+            .unwrap_or(1.0)
+            .max(0.01);
+        PASO_CAPA / escala_z
+    }
+
+    /// Índices de las capas de un plano, de abajo (fondo) a arriba (frente).
+    ///
+    /// El orden visual lo marca la Z local: no se reordena el vector de formas
+    /// porque los grupos guardan índices y se romperían todas las referencias.
+    fn capas_ordenadas(&self, g: usize) -> Vec<usize> {
+        let mut capas: Vec<usize> = self
+            .formas
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.grupo == Some(g))
+            .map(|(i, _)| i)
+            .collect();
+        // `sort_by` es estable: con la misma Z se respeta el orden de creación.
+        capas.sort_by(|&a, &b| {
+            self.formas[a].posicion[2]
+                .partial_cmp(&self.formas[b].posicion[2])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        capas
+    }
+
+    /// Vuelve a repartir las capas del plano `g` con una separación uniforme.
+    ///
+    /// Se llama al añadir, borrar, restaurar, duplicar o mover capas. Conserva
+    /// el orden actual (el de la Z) y deja la capa del fondo en Z = 0.
+    fn reapilar_capas(&mut self, g: usize) {
+        let capas = self.capas_ordenadas(g);
+        let paso = self.paso_capa(g);
+        for (orden, &i) in capas.iter().enumerate() {
+            let z = orden as f32 * paso;
+            if (self.formas[i].posicion[2] - z).abs() > 1e-6 {
+                self.formas[i].posicion[2] = z;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Sube o baja una capa dentro de su plano.
+    ///
+    /// `hacia_arriba` la acerca al frente (más Z) y `false` la manda al fondo.
+    /// Devuelve `false` si ya estaba en el extremo.
+    fn mover_capa(&mut self, i: usize, hacia_arriba: bool) -> bool {
+        let Some(g) = self.plano_de_forma(i) else {
+            return false;
+        };
+        let mut capas = self.capas_ordenadas(g);
+        let Some(pos) = capas.iter().position(|&capa| capa == i) else {
+            return false;
+        };
+        let destino = if hacia_arriba {
+            if pos + 1 >= capas.len() {
+                return false;
+            }
+            pos + 1
+        } else {
+            if pos == 0 {
+                return false;
+            }
+            pos - 1
+        };
+        capas.swap(pos, destino);
+        let paso = self.paso_capa(g);
+        for (orden, &capa) in capas.iter().enumerate() {
+            self.formas[capa].posicion[2] = orden as f32 * paso;
+        }
+        self.shape_dirty = true;
+        self.dirty = true;
+        true
+    }
+
+    /// Muestra u oculta una capa sin borrarla. El visor ya respeta `oculta`.
+    fn alternar_oculta(&mut self, i: usize) -> bool {
+        let Some(forma) = self.formas.get_mut(i) else {
+            return false;
+        };
+        forma.oculta = !forma.oculta;
+        self.shape_dirty = true;
+        self.dirty = true;
+        true
     }
 
     /// Rellena todas las caras de una forma con un color (lo que hace el
@@ -285,6 +382,7 @@ impl SharedState {
             return false;
         }
         let forma = self.formas.remove(idx);
+        let plano_idx = forma.grupo.filter(|&g| self.es_plano(g));
         let plano = forma
             .grupo
             .and_then(|g| self.grupos.get(g))
@@ -300,6 +398,11 @@ impl SharedState {
             self.forma_activa -= 1;
         } else if idx == self.forma_activa {
             self.forma_activa = self.forma_activa.min(self.formas.len().saturating_sub(1));
+        }
+        if let Some(g) = plano_idx {
+            // Al quitar una capa intermedia las de arriba bajan para que no
+            // queden huecos ni se junten dos en la misma Z.
+            self.reapilar_capas(g);
         }
         self.shape_dirty = true;
         self.dirty = true;
@@ -532,8 +635,13 @@ fn restaurar_de_papelera(state: &mut SharedState, idx: usize) {
                 .grupos
                 .iter()
                 .position(|g| g.es_plano && g.nombre == p.plano);
+            let plano_idx = forma.grupo;
             state.formas.push(forma);
             state.forma_activa = state.formas.len() - 1;
+            if let Some(g) = plano_idx {
+                // Puede volver con una Z ya ocupada: se reparte de nuevo.
+                state.reapilar_capas(g);
+            }
         }
         ElementoPapelera::Plano(p) => {
             let grupo_idx = state.grupos.len();
@@ -543,6 +651,7 @@ fn restaurar_de_papelera(state: &mut SharedState, idx: usize) {
                 state.formas.push(capa);
             }
             state.grupos.push(p.grupo);
+            state.reapilar_capas(grupo_idx);
             if state.formas.len() > primera {
                 state.forma_activa = primera;
             }
@@ -924,6 +1033,8 @@ struct Texts {
     guardar_proyecto: &'static str,
     archivo: &'static str,
     subir: &'static str,
+    bajar: &'static str,
+    duplicar: &'static str,
     carpeta_vacia: &'static str,
     el_archivo_existe: &'static str,
     sobrescribir: &'static str,
@@ -1043,6 +1154,8 @@ const TEXTS: [Texts; 3] = [
         guardar_proyecto: "Guardar proyecto",
         archivo: "Archivo:",
         subir: "Subir",
+        bajar: "Bajar",
+        duplicar: "Duplicar",
         carpeta_vacia: "(No hay proyectos .glb en esta carpeta)",
         el_archivo_existe: "«{}» ya existe. ¿Quieres reemplazarlo?",
         sobrescribir: "Reemplazar",
@@ -1160,6 +1273,8 @@ const TEXTS: [Texts; 3] = [
         guardar_proyecto: "Save project",
         archivo: "File:",
         subir: "Up",
+        bajar: "Down",
+        duplicar: "Duplicate",
         carpeta_vacia: "(No .glb projects in this folder)",
         el_archivo_existe: "«{}» already exists. Replace it?",
         sobrescribir: "Replace",
@@ -1277,6 +1392,8 @@ const TEXTS: [Texts; 3] = [
         guardar_proyecto: "Enregistrer le projet",
         archivo: "Fichier :",
         subir: "Monter",
+        bajar: "Descendre",
+        duplicar: "Dupliquer",
         carpeta_vacia: "(Aucun projet .glb dans ce dossier)",
         el_archivo_existe: "«{}» existe déjà. Le remplacer ?",
         sobrescribir: "Remplacer",
@@ -3515,6 +3632,11 @@ impl UiApp {
                         }
                     }
                 });
+                if state.grupos[g].escala[2] != old_escala[2] {
+                    // La separación se mide en el mundo: al cambiar la escala
+                    // Z hay que repartir las capas otra vez.
+                    state.reapilar_capas(g);
+                }
                 if state.grupos[g].escala != old_escala {
                     state.dirty = true;
                 }
@@ -3548,16 +3670,23 @@ impl UiApp {
 
                 ui.separator();
                 subencabezado(ui, self.tx().capas);
-                let capas: Vec<usize> = (0..state.formas.len())
-                    .filter(|&i| state.formas[i].grupo == Some(g))
-                    .collect();
+                // Se muestran de arriba (frente) a abajo (fondo), como en un
+                // programa de dibujo por capas.
+                let mut capas = state.capas_ordenadas(g);
+                capas.reverse();
                 if capas.is_empty() {
                     ui.label(self.tx().ninguno);
                 }
                 let mut editar: Option<usize> = None;
                 let mut borrar_capa: Option<usize> = None;
                 let mut rellenar: Option<usize> = None;
+                let mut duplicar: Option<usize> = None;
+                let mut subir: Option<usize> = None;
+                let mut bajar: Option<usize> = None;
+                let mut alternar: Option<usize> = None;
                 for &i in &capas {
+                    let es_frente = capas.first() == Some(&i);
+                    let es_fondo = capas.last() == Some(&i);
                     ui.horizontal(|ui| {
                         let c = state.formas[i]
                             .pixeles
@@ -3577,22 +3706,68 @@ impl UiApp {
                         if resp.clicked() {
                             state.color = c;
                         }
+                        let nombre = if state.formas[i].oculta {
+                            egui::RichText::new(state.formas[i].nombre.clone()).weak()
+                        } else {
+                            egui::RichText::new(state.formas[i].nombre.clone())
+                        };
                         if ui
-                            .selectable_label(state.forma_activa == i, &state.formas[i].nombre)
+                            .selectable_label(state.forma_activa == i, nombre)
                             .clicked()
                         {
                             state.forma_activa = i;
                         }
+                        if ui
+                            .add_enabled(!es_frente, egui::Button::new("↑"))
+                            .on_hover_text(self.tx().subir)
+                            .clicked()
+                        {
+                            subir = Some(i);
+                        }
+                        if ui
+                            .add_enabled(!es_fondo, egui::Button::new("↓"))
+                            .on_hover_text(self.tx().bajar)
+                            .clicked()
+                        {
+                            bajar = Some(i);
+                        }
+                        let visibilidad = if state.formas[i].oculta {
+                            self.tx().mostrar
+                        } else {
+                            self.tx().ocultar
+                        };
+                        if ui.button(visibilidad).clicked() {
+                            alternar = Some(i);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
                         if ui.button(self.tx().editar_poligono).clicked() {
                             editar = Some(i);
                         }
                         if ui.button(self.tx().rellenar).clicked() {
                             rellenar = Some(i);
                         }
+                        if ui.button(self.tx().duplicar).clicked() {
+                            duplicar = Some(i);
+                        }
                         if ui.button("X").clicked() {
                             borrar_capa = Some(i);
                         }
                     });
+                    ui.add_space(4.0);
+                }
+                if let Some(i) = subir {
+                    state.mover_capa(i, true);
+                }
+                if let Some(i) = bajar {
+                    state.mover_capa(i, false);
+                }
+                if let Some(i) = alternar {
+                    state.alternar_oculta(i);
+                }
+                if let Some(i) = duplicar {
+                    self.duplicar_capa(state, i);
                 }
                 if let Some(i) = rellenar {
                     let color = state.color;
@@ -3691,6 +3866,7 @@ impl UiApp {
             }
             state.formas.push(forma);
             state.forma_activa = state.formas.len() - 1;
+            state.reapilar_capas(g);
             state.shape_dirty = true;
             state.dirty = true;
 
@@ -3761,6 +3937,29 @@ impl UiApp {
         self.poligono_ajuste = 0.25;
         self.poligono_vertice = None;
         self.subtab = 3;
+    }
+
+    /// Duplica una capa existente justo encima de ella.
+    ///
+    /// La copia conserva contorno, escala, color y textura; solo cambia el
+    /// nombre y la Z. Se apila en su hueco para no tapar a la capa siguiente.
+    fn duplicar_capa(&mut self, state: &mut SharedState, i: usize) -> Option<usize> {
+        let g = state.plano_de_forma(i)?;
+        let mut copia = state.formas.get(i)?.clone();
+        copia.nombre = self.siguiente_nombre_capa(state, g);
+        // La copia nace visible: si el original estaba oculto, el usuario
+        // necesita ver que la duplicación ha funcionado.
+        copia.oculta = false;
+        copia.posicion[2] += state.paso_capa(g) * 0.5;
+        copia.revision = copia.revision.wrapping_add(1);
+        state.formas.push(copia);
+        let nuevo = state.formas.len() - 1;
+        state.reapilar_capas(g);
+        state.forma_activa = nuevo;
+        state.shape_dirty = true;
+        state.dirty = true;
+        self.plano_sel = Some(g);
+        Some(nuevo)
     }
 
     /// Abre el editor de un polígono que ya existe y ajusta la vista a su
@@ -5148,7 +5347,160 @@ mod tests {
             b.cerrado = true;
         }
         app.confirmar_poligono(&mut state);
+        // Una capa oculta debe seguir dibujándose en la lista (con su botón
+        // para volver a mostrarla), sin pánicos.
+        state.formas[0].oculta = true;
         dibujar(&mut app, &mut state);
         assert_eq!(state.formas.len(), 2);
+    }
+
+    /// Añade una capa plana al plano `g` para los tests de la fase 3.
+    fn anadir_capa_de_prueba(state: &mut SharedState, g: usize, nombre: &str) -> usize {
+        let mut capa = FormaData::nuevo_poligono(
+            simplified_core::contorno_cuadrado_por_defecto(),
+            0.0,
+            8,
+            nombre.to_string(),
+        );
+        capa.grupo = Some(g);
+        capa.posicion = [0.0, 0.0, state.siguiente_z_capa(g)];
+        state.formas.push(capa);
+        state.formas.len() - 1
+    }
+
+    #[test]
+    fn reapilar_capas_las_separa_y_ordena() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let a = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+        let b = anadir_capa_de_prueba(&mut state, g, "Capa 2");
+        let c = anadir_capa_de_prueba(&mut state, g, "Capa 3");
+        // Se descolocan a propósito: el orden lo manda la Z, no el índice.
+        state.formas[a].posicion[2] = 5.0;
+        state.formas[b].posicion[2] = 0.01;
+        state.formas[c].posicion[2] = 2.0;
+
+        state.reapilar_capas(g);
+
+        let orden = state.capas_ordenadas(g);
+        assert_eq!(orden, vec![b, c, a]);
+        let paso = state.paso_capa(g);
+        for (posicion, &i) in orden.iter().enumerate() {
+            let esperado = posicion as f32 * paso;
+            assert!(
+                (state.formas[i].posicion[2] - esperado).abs() < 1e-6,
+                "cada capa debe quedar a un paso exacto"
+            );
+        }
+        assert!(state.formas[b].posicion[2].abs() < 1e-6, "el fondo va en 0");
+    }
+
+    #[test]
+    fn la_separacion_entre_capas_se_mide_en_el_mundo() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let _a = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+        let _b = anadir_capa_de_prueba(&mut state, g, "Capa 2");
+
+        let paso_normal = state.paso_capa(g);
+        state.grupos[g].escala[2] = 0.5;
+        let paso_encogido = state.paso_capa(g);
+        assert!(
+            (paso_encogido - paso_normal * 2.0).abs() < 1e-6,
+            "al encoger el plano en Z las capas se separan más en local"
+        );
+
+        state.reapilar_capas(g);
+        let orden = state.capas_ordenadas(g);
+        let z0 = state.formas[orden[0]].posicion[2];
+        let z1 = state.formas[orden[1]].posicion[2];
+        let mundo = (z1 - z0) * state.grupos[g].escala[2];
+        assert!(
+            (mundo - PASO_CAPA).abs() < 1e-6,
+            "la separación visible debe seguir siendo PASO_CAPA"
+        );
+    }
+
+    #[test]
+    fn mover_capa_cambia_el_orden_y_respeta_los_extremos() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let a = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+        let b = anadir_capa_de_prueba(&mut state, g, "Capa 2");
+        let c = anadir_capa_de_prueba(&mut state, g, "Capa 3");
+        state.reapilar_capas(g);
+
+        assert!(state.mover_capa(b, true), "la capa del medio puede subir");
+        assert_eq!(state.capas_ordenadas(g), vec![a, c, b]);
+        assert!(!state.mover_capa(b, true), "ya está en el frente");
+
+        assert!(state.mover_capa(b, false), "puede volver a bajar");
+        assert_eq!(state.capas_ordenadas(g), vec![a, b, c]);
+        assert!(!state.mover_capa(a, false), "ya está en el fondo");
+    }
+
+    #[test]
+    fn duplicar_una_capa_la_copia_encima_y_visible() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let original = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+        state.rellenar_forma(original, [1, 2, 3, 255]);
+        state.formas[original].oculta = true;
+
+        let copia = app.duplicar_capa(&mut state, original).unwrap();
+
+        assert_ne!(copia, original);
+        assert_eq!(state.formas[copia].grupo, Some(g));
+        assert_eq!(state.formas[copia].pixeles, state.formas[original].pixeles);
+        assert_eq!(state.formas[copia].nombre, "Capa 2");
+        assert!(
+            !state.formas[copia].oculta,
+            "la copia nace visible aunque el original esté oculto"
+        );
+        assert!(state.formas[copia].posicion[2] > state.formas[original].posicion[2]);
+        assert_eq!(state.forma_activa, copia);
+    }
+
+    #[test]
+    fn ocultar_una_capa_no_la_borra() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let a = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+
+        assert!(state.alternar_oculta(a));
+        assert!(state.formas[a].oculta);
+        assert_eq!(state.formas.len(), 2, "seguimos teniendo cubo y capa");
+
+        assert!(state.alternar_oculta(a));
+        assert!(!state.formas[a].oculta);
+        assert!(!state.alternar_oculta(99));
+    }
+
+    #[test]
+    fn borrar_y_restaurar_una_capa_reapila_las_demas() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let g = state.crear_plano();
+        let _a = anadir_capa_de_prueba(&mut state, g, "Capa 1");
+        let b = anadir_capa_de_prueba(&mut state, g, "Capa 2");
+        let _c = anadir_capa_de_prueba(&mut state, g, "Capa 3");
+        state.reapilar_capas(g);
+
+        assert!(state.mover_capa_a_papelera(b));
+        let orden = state.capas_ordenadas(g);
+        assert_eq!(orden.len(), 2);
+        let paso = state.paso_capa(g);
+        assert!(
+            (state.formas[orden[1]].posicion[2] - paso).abs() < 1e-6,
+            "al borrar la del medio no queda un hueco"
+        );
+
+        restaurar_de_papelera(&mut state, 0);
+        let orden = state.capas_ordenadas(g);
+        assert_eq!(orden.len(), 3);
+        for (posicion, &i) in orden.iter().enumerate() {
+            let esperado = posicion as f32 * paso;
+            assert!((state.formas[i].posicion[2] - esperado).abs() < 1e-6);
+        }
     }
 }

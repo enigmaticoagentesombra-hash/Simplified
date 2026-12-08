@@ -335,8 +335,8 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Persistencia**: `VERSION_PROYECTO = 5`. Un proyecto v3 con un polígono sin campos se migra al cuadrado por defecto de 1×1, grosor 1.0 y escala 1.0. `huella()` incluye el contorno, el grosor y la escala para que undo/redo detecte los cambios.
 - **Verificación**: `cargo build`, `cargo clippy --offline --workspace --all-targets` (0 avisos) y `cargo test --offline --workspace` (**70 tests**: 13 core + 15 geometry + 16 io + 2 materials + 16 app + 8 render).
 
-## Planos 2D (fases 1 y 2 completadas)
-- **Idea («Dibujar Planos»)**: crear planos con la forma que el usuario dibuje (la Extrusión sin grosor) y apilarlos en **capas** (esclerótica → iris → pupila) para arte 2D dentro del visor: ojos, estilo Paper Mario, novelas gráficas. Se hará en 3 fases; las fases 1 y 2 ya están.
+## Planos 2D (fases 1, 2 y 3 completadas)
+- **Idea («Dibujar Planos»)**: crear planos con la forma que el usuario dibuje (la Extrusión sin grosor) y apilarlos en **capas** (esclerótica → iris → pupila) para arte 2D dentro del visor: ojos, estilo Paper Mario, novelas gráficas. Las tres fases están hechas.
 - **Fase 1 (hecha)**: un polígono con `poligono_profundidad = 0.0` es un plano.
   - `mallas_poligono` acepta grosor `0.0` y devuelve **una sola malla** (la tapa frontal) en `Z = 0`; el grosor negativo sigue rechazado.
   - `FormaData::poligono_plano()` centraliza la regla (`tipo == Poligono && grosor <= 0`); `num_caras()` devuelve **1** y `refrescar_poligono()` deja un solo `pixeles`.
@@ -349,11 +349,17 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
   - **Coordenadas del lienzo**: `plano_a_local`/`plano_a_mundo` convierten entre mundo y el espacio local del plano (traslación, rotación Z y escala XY). Las rotaciones X/Y no se representan en el lienzo 2D.
   - **Papelera**: `ElementoPapelera::Capa` y `ElementoPapelera::Plano`; borrar un plano mueve también todas sus capas y restaurarlo las recupera. Igual que con las formas, no se permite dejar la escena sin nada (`no_se_puede_borrar_ultima`).
   - **Persistencia**: `VERSION_PROYECTO = 6`; `migrar_extras` añade `es_plano: false` a los grupos v5 y anteriores. `huella()` incluye `es_plano` para que undo/redo detecte el cambio de tipo de grupo.
-- **Fase 3 (pendiente)**: reordenar/duplicar/ocultar capas y separación automática entre ellas para evitar el parpadeo (*z-fighting*).
+- **Fase 3 (hecha)**: gestión completa de capas.
+  - **Reordenar**: la lista se muestra de arriba (frente) a abajo (fondo), como en un programa de dibujo. Las flechas ↑/↓ intercambian la capa con su vecina y se deshabilitan en los extremos. El orden visual lo define la **Z local**, no el índice del vector de formas: reordenar el vector rompería los índices que guardan los grupos.
+  - **Duplicar**: clona contorno, escala, textura y transformación, la coloca justo encima del original, la deja visible y le da el siguiente nombre libre («Capa N»).
+  - **Ocultar/mostrar**: usa el campo `oculta` que el visor ya respetaba; la capa sigue en la lista (con el nombre atenuado y el botón «Mostrar») y no se borra.
+  - **Reapilado automático**: `capas_ordenadas`, `reapilar_capas`, `mover_capa` y `alternar_oculta` viven en `SharedState`. Al añadir, borrar, restaurar, duplicar o mover una capa se reparte la Z con `PASO_CAPA`; la capa del fondo queda en 0. La separación se calcula con `paso_capa(g) = PASO_CAPA / escala_z`, así que al escalar el plano en Z la distancia **en el mundo** sigue siendo 0.02 y no aparece *z-fighting*.
+  - **Papelera**: borrar una capa intermedia reapila las demás; restaurarla la vuelve a encajar en su plano (si existe) y la reparte otra vez.
+- **Fase 4 (idea futura)**: *billboard* (que el plano mire siempre a la cámara), animación de capas y separación adaptativa según la distancia de la cámara.
 - **Decisión**: los planos quedan fijos mirando al frente; el modo *billboard* (mirar siempre a la cámara) queda para más adelante.
-- **Verificación**: 82 tests (16 core + 16 geometry + 19 io + 2 materials + 21 app + 8 render), clippy y fmt en verde.
+- **Verificación**: 88 tests (16 core + 16 geometry + 19 io + 2 materials + 27 app + 8 render), clippy y fmt en verde.
 
 ## Ideas en espera (no implementar todavía)
-- **Planos 2D con capas**: ver la sección «Planos 2D»; las fases 1 y 2 ya están hechas y falta la fase 3 (reordenar, duplicar, ocultar y separar capas).
+- **Planos 2D: billboard y animación**: las tres fases de planos con capas ya están hechas; el modo *billboard* (mirar siempre a la cámara) y el arte animado quedan para más adelante.
 - **Extrusión en el suelo (plano X/Z)**: la subpestaña Extrusión ya dibuja en X/Y y extruye en Z. Falta poder elegir el plano X/Z para siluetas vistas desde arriba.
 - **Polígonos libres en 3D** (mover vértices en el espacio): variante avanzada, mucho más trabajo; solo si algún día se pide.
