@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 5;
+pub const VERSION_PROYECTO: u32 = 6;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -688,6 +688,17 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
     // v4 añadió el contorno y el grosor del polígono; v5, su escala uniforme.
     // El bucle de campos nuevos de más abajo los rellena con los valores por
     // defecto de `FormaData::new` (cuadrado de 1×1, grosor 1.0 y escala 1.0).
+    // v6 añadió los planos 2D: sus capas son polígonos planos dentro de un
+    // grupo marcado con `es_plano`. Los grupos anteriores no lo eran.
+    if let Some(grupos) = obj.get_mut("grupos").and_then(|v| v.as_array_mut()) {
+        for grupo in grupos {
+            if let Some(grupo_obj) = grupo.as_object_mut() {
+                grupo_obj
+                    .entry("es_plano")
+                    .or_insert(serde_json::json!(false));
+            }
+        }
+    }
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -772,7 +783,7 @@ pub fn copia_de_seguridad(path: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simplified_core::FormaData;
+    use simplified_core::{FormaData, contorno_cuadrado_por_defecto};
 
     fn proyecto_de_prueba() -> ProjectData {
         ProjectData {
@@ -960,6 +971,91 @@ mod tests {
     }
 
     #[test]
+    fn un_plano_con_capas_se_guarda_y_se_recupera() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.grupos.push(GrupoData {
+            nombre: "Plano 1".into(),
+            posicion: [2.0, 0.0, 0.0],
+            es_plano: true,
+            ..GrupoData::default()
+        });
+        let g = proyecto.grupos.len() - 1;
+        for (nombre, z, color) in [
+            ("Base", 0.0, [255u8, 255, 255, 255]),
+            ("Capa 1", 0.02, [0, 0, 255, 255]),
+        ] {
+            let mut capa =
+                FormaData::nuevo_poligono(contorno_cuadrado_por_defecto(), 0.0, 8, nombre.into());
+            capa.grupo = Some(g);
+            capa.posicion = [0.0, 0.0, z];
+            for px in capa.pixeles[0].as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&color);
+            }
+            proyecto.formas.push(capa);
+        }
+
+        let path = ruta("plano_capas.glb");
+        exportar_glb(&proyecto, &path).expect("exportar_glb");
+
+        // El plano sale como un nodo de grupo con sus capas dentro.
+        let root = json_de_glb(&path);
+        let grupos: Vec<&serde_json::Value> = root["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["name"] == "Plano 1")
+            .collect();
+        assert_eq!(grupos.len(), 1, "el plano debe ser un nodo");
+        assert_eq!(grupos[0]["children"].as_array().unwrap().len(), 2);
+        // Las dos capas son planos: exactamente dos materiales de doble cara
+        // (el cubo de la escena de prueba sigue siendo de una cara).
+        let dobles = root["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["doubleSided"].as_bool() == Some(true))
+            .count();
+        assert_eq!(dobles, 2, "cada capa debe verse por los dos lados");
+
+        let data = importar_glb(&path).expect("importar_glb");
+        assert_eq!(data.grupos.len(), 1);
+        assert!(data.grupos[0].es_plano);
+        let capas: Vec<&FormaData> = data.formas.iter().filter(|f| f.grupo == Some(0)).collect();
+        assert_eq!(capas.len(), 2);
+        assert_eq!(capas[0].nombre, "Base");
+        assert_eq!(capas[1].nombre, "Capa 1");
+        assert!(capas.iter().all(|f| f.poligono_plano()));
+        assert!((capas[1].posicion[2] - 0.02).abs() < 1e-6);
+        assert_eq!(&capas[1].pixeles[0][0..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn migra_grupos_v5_sin_es_plano() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.grupos.push(GrupoData {
+            nombre: "G".into(),
+            ..GrupoData::default()
+        });
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(5);
+        extras["grupos"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("es_plano");
+
+        let path = ruta("v5_grupo.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v5 debe migrar");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.migrado_desde, Some(5));
+        assert!(!data.grupos[0].es_plano);
+    }
+
+    #[test]
     fn migra_un_poligono_v3_sin_contorno() {
         let proyecto = proyecto_de_prueba();
         let mut extras = serde_json::to_value(&proyecto).unwrap();
@@ -996,6 +1092,7 @@ mod tests {
             rotacion: [0.0, 0.0, 0.0],
             escala: [2.0, 2.0, 2.0],
             exportar_como_grupo: true,
+            es_plano: false,
         });
         proyecto.formas[1].grupo = Some(0);
 
@@ -1032,6 +1129,7 @@ mod tests {
             rotacion: [0.0, 0.0, 0.0],
             escala: [2.0, 2.0, 2.0],
             exportar_como_grupo: false,
+            es_plano: false,
         });
         proyecto.formas[1].grupo = Some(0);
         proyecto.formas[1].posicion = [0.5, 0.0, 0.0];

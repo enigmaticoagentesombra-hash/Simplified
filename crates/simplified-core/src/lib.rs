@@ -69,6 +69,14 @@ pub struct GrupoData {
     /// transformación del grupo ya aplicada.
     #[serde(default = "exportar_como_grupo_por_defecto")]
     pub exportar_como_grupo: bool,
+    /// Si es `true`, el grupo es un **plano 2D con capas**.
+    ///
+    /// Un plano no es una forma aparte: es un grupo cuyos miembros son
+    /// polígonos planos (grosor 0) apilados en Z. La pestaña «Planos» lo
+    /// gestiona como una unidad (base, capa 1, capa 2…) y el visor lo dibuja
+    /// con la ruta normal de formas y grupos.
+    #[serde(default)]
+    pub es_plano: bool,
 }
 
 impl Default for GrupoData {
@@ -79,6 +87,7 @@ impl Default for GrupoData {
             rotacion: [0.0, 0.0, 0.0],
             escala: [1.0, 1.0, 1.0],
             exportar_como_grupo: true,
+            es_plano: false,
         }
     }
 }
@@ -492,12 +501,34 @@ pub struct GrupoPapelera {
     pub eliminado: u64,
 }
 
+/// Una capa de un plano guardada en la papelera.
+///
+/// `plano` es el nombre del plano al que pertenecía. Al restaurar se vuelve a
+/// enlazar con ese plano si todavía existe; si no, queda como polígono plano
+/// suelto (visible en la lista de Formas).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CapaPapelera {
+    pub forma: FormaData,
+    pub plano: String,
+    pub eliminada: u64,
+}
+
+/// Un plano completo guardado en la papelera: su grupo y todas sus capas.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlanoPapelera {
+    pub grupo: GrupoData,
+    pub capas: Vec<FormaData>,
+    pub eliminado: u64,
+}
+
 /// Algo que el usuario borró y todavía se puede recuperar.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "tipo")]
 pub enum ElementoPapelera {
     Forma(FormaPapelera),
     Grupo(GrupoPapelera),
+    Capa(CapaPapelera),
+    Plano(PlanoPapelera),
 }
 
 impl ElementoPapelera {
@@ -506,6 +537,8 @@ impl ElementoPapelera {
         match self {
             ElementoPapelera::Forma(f) => f.eliminada,
             ElementoPapelera::Grupo(g) => g.eliminado,
+            ElementoPapelera::Capa(c) => c.eliminada,
+            ElementoPapelera::Plano(p) => p.eliminado,
         }
     }
 
@@ -514,6 +547,8 @@ impl ElementoPapelera {
         match self {
             ElementoPapelera::Forma(f) => &f.forma.nombre,
             ElementoPapelera::Grupo(g) => &g.grupo.nombre,
+            ElementoPapelera::Capa(c) => &c.forma.nombre,
+            ElementoPapelera::Plano(p) => &p.grupo.nombre,
         }
     }
 
@@ -743,6 +778,40 @@ mod tests {
         f.refrescar_poligono(8);
         assert_eq!(f.pixeles.len(), 1);
         assert_eq!(f.cara_sel, 0);
+    }
+
+    #[test]
+    fn un_grupo_nuevo_no_es_un_plano() {
+        // Los grupos normales siguen siendo grupos: solo la pestaña Planos
+        // marca `es_plano` al crear uno.
+        assert!(!GrupoData::new().es_plano);
+        assert!(GrupoData::new().exportar_como_grupo);
+    }
+
+    #[test]
+    fn la_papelera_reconoce_capas_y_planos() {
+        let grupo = GrupoData {
+            nombre: "Plano 1".into(),
+            es_plano: true,
+            ..GrupoData::default()
+        };
+        let capa =
+            FormaData::nuevo_poligono(contorno_cuadrado_por_defecto(), 0.0, 8, "Base".into());
+        let capa_en_papelera = ElementoPapelera::Capa(CapaPapelera {
+            forma: capa.clone(),
+            plano: grupo.nombre.clone(),
+            eliminada: 10,
+        });
+        let plano_en_papelera = ElementoPapelera::Plano(PlanoPapelera {
+            grupo,
+            capas: vec![capa],
+            eliminado: 20,
+        });
+
+        assert_eq!(capa_en_papelera.nombre(), "Base");
+        assert_eq!(capa_en_papelera.eliminado(), 10);
+        assert_eq!(plano_en_papelera.nombre(), "Plano 1");
+        assert_eq!(plano_en_papelera.eliminado(), 20);
     }
 
     #[test]

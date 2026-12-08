@@ -20,9 +20,9 @@
 //! porque el callback de dibujo de egui lo necesita.
 
 use simplified_core::{
-    ElementoPapelera, ErrorContorno, FormaData, FormaPapelera, FormaTipo, GrupoData, GrupoPapelera,
-    MaterialTipo, ahora_unix, contorno_valido, limpiar_papelera, normalizar_contorno,
-    redimensionar_pixeles,
+    CapaPapelera, ElementoPapelera, ErrorContorno, FormaData, FormaPapelera, FormaTipo, GrupoData,
+    GrupoPapelera, MaterialTipo, PlanoPapelera, ahora_unix, contorno_valido, limpiar_papelera,
+    normalizar_contorno, redimensionar_pixeles,
 };
 use simplified_io::{
     Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
@@ -180,6 +180,7 @@ impl SharedState {
             f32s(&g.rotacion, &mut h);
             f32s(&g.escala, &mut h);
             g.exportar_como_grupo.hash(&mut h);
+            g.es_plano.hash(&mut h);
         }
         // La papelera también forma parte del documento: borrar o restaurar
         // debe crear un paso de deshacer.
@@ -217,6 +218,131 @@ impl SharedState {
         if let Some(f) = self.formas.get_mut(forma_idx) {
             f.grupo = grupo;
         }
+    }
+
+    /// ¿El grupo `idx` es un plano 2D con capas?
+    fn es_plano(&self, idx: usize) -> bool {
+        self.grupos.get(idx).is_some_and(|g| g.es_plano)
+    }
+
+    /// Si la forma `i` es una capa, devuelve el índice de su plano.
+    fn plano_de_forma(&self, i: usize) -> Option<usize> {
+        self.formas
+            .get(i)
+            .and_then(|f| f.grupo)
+            .filter(|&g| self.es_plano(g))
+    }
+
+    /// Crea un plano vacío (sin capas todavía) y devuelve su índice.
+    fn crear_plano(&mut self) -> usize {
+        let n = self.grupos.iter().filter(|g| g.es_plano).count() + 1;
+        let mut grupo = GrupoData::new();
+        grupo.nombre = format!("Plano {}", n);
+        grupo.es_plano = true;
+        self.grupos.push(grupo);
+        self.grupos.len() - 1
+    }
+
+    /// Z local que le toca a la próxima capa: encima de la última.
+    fn siguiente_z_capa(&self, g: usize) -> f32 {
+        let max = self
+            .formas
+            .iter()
+            .filter(|f| f.grupo == Some(g))
+            .map(|f| f.posicion[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        if max.is_finite() {
+            max + PASO_CAPA
+        } else {
+            0.0
+        }
+    }
+
+    /// Rellena todas las caras de una forma con un color (lo que hace el
+    /// botón «Rellenar» de las capas). Sube la revisión para que el visor y el
+    /// historial se enteren.
+    fn rellenar_forma(&mut self, i: usize, color: [u8; 4]) -> bool {
+        let Some(forma) = self.formas.get_mut(i) else {
+            return false;
+        };
+        for cara in &mut forma.pixeles {
+            for px in cara.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&color);
+            }
+        }
+        forma.revision = forma.revision.wrapping_add(1);
+        self.shape_dirty = true;
+        self.dirty = true;
+        true
+    }
+
+    /// Mueve una capa a la papelera sin destruirla.
+    ///
+    /// Se conserva al menos una forma en la escena, porque la app necesita
+    /// siempre una forma activa para pintar.
+    fn mover_capa_a_papelera(&mut self, idx: usize) -> bool {
+        if idx >= self.formas.len() || self.formas.len() <= 1 {
+            return false;
+        }
+        let forma = self.formas.remove(idx);
+        let plano = forma
+            .grupo
+            .and_then(|g| self.grupos.get(g))
+            .map(|g| g.nombre.clone())
+            .unwrap_or_default();
+        self.papelera.push(ElementoPapelera::Capa(CapaPapelera {
+            forma,
+            plano,
+            eliminada: ahora_unix(),
+        }));
+
+        if idx < self.forma_activa {
+            self.forma_activa -= 1;
+        } else if idx == self.forma_activa {
+            self.forma_activa = self.forma_activa.min(self.formas.len().saturating_sub(1));
+        }
+        self.shape_dirty = true;
+        self.dirty = true;
+        true
+    }
+
+    /// Mueve un plano entero (grupo y capas) a la papelera.
+    ///
+    /// Devuelve `false` si al quitarlo la escena se quedaría vacía, porque la
+    /// app no sabe dibujar un proyecto sin ninguna forma.
+    fn mover_plano_a_papelera(&mut self, g: usize) -> bool {
+        if !self.es_plano(g) {
+            return false;
+        }
+        let indices: Vec<usize> = self
+            .formas
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.grupo == Some(g))
+            .map(|(i, _)| i)
+            .collect();
+        if self.formas.len() <= indices.len() {
+            return false;
+        }
+
+        let grupo = self.grupos[g].clone();
+        let mut capas = Vec::new();
+        for i in indices.into_iter().rev() {
+            capas.push(self.formas.remove(i));
+        }
+        capas.reverse();
+        self.borrar_grupo(g);
+        self.papelera.push(ElementoPapelera::Plano(PlanoPapelera {
+            grupo,
+            capas,
+            eliminado: ahora_unix(),
+        }));
+        if self.forma_activa >= self.formas.len() {
+            self.forma_activa = self.formas.len().saturating_sub(1);
+        }
+        self.shape_dirty = true;
+        self.dirty = true;
+        true
     }
 
     /// Mueve una forma a la papelera (no la destruye). Se conserva al menos
@@ -304,6 +430,33 @@ fn proyecto_para_guardar(state: &SharedState) -> ProjectData {
     proyecto
 }
 
+/// Pasa un punto del mundo a coordenadas locales del plano `g`.
+///
+/// El lienzo de Planos trabaja en coordenadas del mundo, pero las capas se
+/// guardan relativas a su grupo (el visor aplica `grupo * forma`). Se deshace
+/// la traslación, la rotación en Z y la escala X/Y del plano. Las rotaciones
+/// en X/Y no se representan en el lienzo 2D.
+fn plano_a_local(g: &GrupoData, p: [f32; 2]) -> [f32; 2] {
+    let dx = p[0] - g.posicion[0];
+    let dy = p[1] - g.posicion[1];
+    let (s, c) = (-g.rotacion[2]).sin_cos();
+    let rx = dx * c - dy * s;
+    let ry = dx * s + dy * c;
+    [
+        rx / g.escala[0].abs().max(0.001),
+        ry / g.escala[1].abs().max(0.001),
+    ]
+}
+
+/// Pasa un punto local del plano `g` a coordenadas del mundo (lo contrario de
+/// `plano_a_local`).
+fn plano_a_mundo(g: &GrupoData, p: [f32; 2]) -> [f32; 2] {
+    let x = p[0] * g.escala[0];
+    let y = p[1] * g.escala[1];
+    let (s, c) = g.rotacion[2].sin_cos();
+    [g.posicion[0] + x * c - y * s, g.posicion[1] + x * s + y * c]
+}
+
 /// Guarda el proyecto en `path`.
 ///
 /// Si el proyecto se abrió de una versión antigua, antes de sobrescribirlo
@@ -369,6 +522,30 @@ fn restaurar_de_papelera(state: &mut SharedState, idx: usize) {
                 }
             }
             state.grupos.push(p.grupo);
+        }
+        ElementoPapelera::Capa(p) => {
+            // La capa vuelve a su plano si todavía existe (se busca por
+            // nombre, porque los índices pueden haber cambiado); si no, queda
+            // como polígono plano suelto.
+            let mut forma = p.forma;
+            forma.grupo = state
+                .grupos
+                .iter()
+                .position(|g| g.es_plano && g.nombre == p.plano);
+            state.formas.push(forma);
+            state.forma_activa = state.formas.len() - 1;
+        }
+        ElementoPapelera::Plano(p) => {
+            let grupo_idx = state.grupos.len();
+            let primera = state.formas.len();
+            for mut capa in p.capas {
+                capa.grupo = Some(grupo_idx);
+                state.formas.push(capa);
+            }
+            state.grupos.push(p.grupo);
+            if state.formas.len() > primera {
+                state.forma_activa = primera;
+            }
         }
     }
     state.shape_dirty = true;
@@ -477,6 +654,7 @@ fn main() {
         poligono_vista: 2.5,
         poligono_centro: [0.0, 0.0],
         poligono_vertice: None,
+        plano_sel: None,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -532,6 +710,8 @@ enum Lang {
 enum BorradoPendiente {
     Forma(usize),
     Grupo(usize),
+    Capa(usize),
+    Plano(usize),
 }
 
 /// Modo del diálogo de archivos.
@@ -772,6 +952,18 @@ struct Texts {
     dibuja_poligono: &'static str,
     contorno_invalido: &'static str,
     borrador: &'static str,
+    planos: &'static str,
+    nuevo_plano: &'static str,
+    planos_ayuda: &'static str,
+    dibuja_plano: &'static str,
+    capa: &'static str,
+    capas: &'static str,
+    anadir_capa: &'static str,
+    rellenar: &'static str,
+    capas_en_planos: &'static str,
+    no_se_puede_borrar_ultima: &'static str,
+    volver_planos: &'static str,
+    dibuja_capa: &'static str,
 }
 
 const TEXTS: [Texts; 3] = [
@@ -879,6 +1071,18 @@ const TEXTS: [Texts; 3] = [
         dibuja_poligono: "Dibuja una silueta. Con grosor 0 se queda como plano; con grosor se vuelve 3D.",
         contorno_invalido: "El contorno no es válido",
         borrador: "borrador",
+        planos: "Planos",
+        nuevo_plano: "Nuevo plano",
+        planos_ayuda: "Arte 2D por capas: dibuja la base y añade capas encima.",
+        dibuja_plano: "Todavía no hay planos. Crea uno y dibuja su primera capa.",
+        capa: "Capa",
+        capas: "capas",
+        anadir_capa: "Añadir capa",
+        rellenar: "Rellenar",
+        capas_en_planos: "Las capas se editan en la subpestaña Planos.",
+        no_se_puede_borrar_ultima: "No se puede dejar la escena sin ninguna forma.",
+        volver_planos: "Volver a planos",
+        dibuja_capa: "Dibuja el contorno de esta capa. Siempre es plana (sin grosor).",
     },
     Texts {
         lienzo: "Canvas",
@@ -984,6 +1188,18 @@ const TEXTS: [Texts; 3] = [
         dibuja_poligono: "Draw a silhouette. Thickness 0 keeps it flat; add thickness to make it 3D.",
         contorno_invalido: "The outline is not valid",
         borrador: "draft",
+        planos: "Planes",
+        nuevo_plano: "New plane",
+        planos_ayuda: "2D art by layers: draw the base and add layers on top.",
+        dibuja_plano: "No planes yet. Create one and draw its first layer.",
+        capa: "Layer",
+        capas: "layers",
+        anadir_capa: "Add layer",
+        rellenar: "Fill",
+        capas_en_planos: "Layers are edited in the Planes tab.",
+        no_se_puede_borrar_ultima: "The scene cannot be left with no shapes.",
+        volver_planos: "Back to planes",
+        dibuja_capa: "Draw this layer's outline. It is always flat (no thickness).",
     },
     Texts {
         lienzo: "Toile",
@@ -1089,6 +1305,18 @@ const TEXTS: [Texts; 3] = [
         dibuja_poligono: "Dessinez une silhouette. Une épaisseur de 0 la laisse plate ; ajoutez de l'épaisseur pour la passer en 3D.",
         contorno_invalido: "Le contour n'est pas valide",
         borrador: "brouillon",
+        planos: "Plans",
+        nuevo_plano: "Nouveau plan",
+        planos_ayuda: "Art 2D par calques : dessinez la base et ajoutez des calques.",
+        dibuja_plano: "Aucun plan pour l'instant. Créez-en un et dessinez son premier calque.",
+        capa: "Calque",
+        capas: "calques",
+        anadir_capa: "Ajouter un calque",
+        rellenar: "Remplir",
+        capas_en_planos: "Les calques s'éditent dans l'onglet Plans.",
+        no_se_puede_borrar_ultima: "La scène ne peut pas rester sans aucune forme.",
+        volver_planos: "Retour aux plans",
+        dibuja_capa: "Dessinez le contour de ce calque. Il est toujours plat (sans épaisseur).",
     },
 ];
 
@@ -1288,6 +1516,9 @@ fn boton_pestana(ui: &mut egui::Ui, activo: bool, texto: &str) -> egui::Response
 const PASO_POSICION: f32 = 0.10;
 const PASO_ROTACION: f32 = 0.10;
 const PASO_ESCALA: f32 = 0.10;
+/// Separación en Z entre capas de un mismo plano. Un valor pequeño evita que
+/// se vean como una sola imagen, pero deja sitio a muchas capas.
+const PASO_CAPA: f32 = 0.02;
 
 /// Polígono que se está dibujando. Todavía no forma parte del proyecto: si el
 /// usuario cancela, desaparece sin dejar rastro en el historial.
@@ -1298,6 +1529,10 @@ struct BorradorPoligono {
     profundidad: f32,
     cerrado: bool,
     error: Option<String>,
+    /// Si es `Some(g)`, el borrador es una **capa** del plano `g`: al
+    /// confirmar se crea un polígono plano dentro de ese grupo. Si es `None`
+    /// es un polígono normal de la subpestaña Extrusión.
+    destino_plano: Option<usize>,
 }
 
 /// Acciones del lienzo 2D que no son un simple cambio de puntos.
@@ -1368,6 +1603,8 @@ struct UiApp {
     poligono_centro: [f32; 2],
     /// Vértice que se está arrastrando en el lienzo.
     poligono_vertice: Option<usize>,
+    /// Plano seleccionado en la subpestaña Planos.
+    plano_sel: Option<usize>,
 }
 
 impl UiApp {
@@ -1618,6 +1855,26 @@ impl UiApp {
                     st.mensaje = self.tx().borrado_a_papelera.replace("{}", &nombre);
                 }
             }
+            BorradoPendiente::Capa(i) => {
+                let nombre = st.formas.get(i).map(|f| f.nombre.clone());
+                if st.mover_capa_a_papelera(i) {
+                    if let Some(nombre) = nombre {
+                        st.mensaje = self.tx().borrado_a_papelera.replace("{}", &nombre);
+                    }
+                } else {
+                    st.mensaje = self.tx().no_se_puede_borrar_ultima.to_string();
+                }
+            }
+            BorradoPendiente::Plano(i) => {
+                if st.es_plano(i) {
+                    let nombre = st.grupos[i].nombre.clone();
+                    if st.mover_plano_a_papelera(i) {
+                        st.mensaje = self.tx().borrado_a_papelera.replace("{}", &nombre);
+                    } else {
+                        st.mensaje = self.tx().no_se_puede_borrar_ultima.to_string();
+                    }
+                }
+            }
         }
     }
 
@@ -1642,10 +1899,15 @@ impl UiApp {
                     .get(i)
                     .map(|f| f.nombre.clone())
                     .unwrap_or_default(),
-                BorradoPendiente::Grupo(i) => st
+                BorradoPendiente::Grupo(i) | BorradoPendiente::Plano(i) => st
                     .grupos
                     .get(i)
                     .map(|g| g.nombre.clone())
+                    .unwrap_or_default(),
+                BorradoPendiente::Capa(i) => st
+                    .formas
+                    .get(i)
+                    .map(|f| f.nombre.clone())
                     .unwrap_or_default(),
             }
         };
@@ -2393,7 +2655,7 @@ impl UiApp {
     }
 
     fn ui_forma_tab(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if boton_pestana(ui, self.subtab == 0, self.tx().formas).clicked() {
                 self.subtab = 0;
@@ -2404,12 +2666,16 @@ impl UiApp {
             if boton_pestana(ui, self.subtab == 2, self.tx().extrusion).clicked() {
                 self.subtab = 2;
             }
+            if boton_pestana(ui, self.subtab == 3, self.tx().planos).clicked() {
+                self.subtab = 3;
+            }
         });
         ui.add_space(4.0);
         match self.subtab {
             0 => self.ui_forma(ui, state),
             1 => self.ui_grupos(ui, state),
             2 => self.ui_extrusion(ui, state),
+            3 => self.ui_planos(ui, state),
             _ => {}
         }
     }
@@ -2422,9 +2688,20 @@ impl UiApp {
                 encabezado(ui, self.tx().formas);
                 ui.separator();
 
+                // Las capas de un plano no aparecen en la lista de Formas: se
+                // gestionan desde la subpestaña Planos.
+                let indices: Vec<usize> = (0..state.formas.len())
+                    .filter(|&i| state.plano_de_forma(i).is_none())
+                    .collect();
+                if state.plano_de_forma(state.forma_activa).is_some()
+                    && let Some(&i) = indices.first()
+                {
+                    state.forma_activa = i;
+                }
+
                 let mut borrar: Option<usize> = None;
                 let mut editar_poligono: Option<usize> = None;
-                for i in 0..state.formas.len() {
+                for &i in &indices {
                     let activa = state.forma_activa == i;
                     ui.horizontal(|ui| {
                         if ui
@@ -2473,7 +2750,9 @@ impl UiApp {
                     self.subtab = 2;
                 }
 
-                if let Some(borrador) = &self.poligono_borrador {
+                if let Some(borrador) = &self.poligono_borrador
+                    && borrador.destino_plano.is_none()
+                {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
@@ -2488,6 +2767,7 @@ impl UiApp {
 
                 // Add button at bottom, with dropdown
                 let mut crear_poligono = false;
+                let mut crear_plano = false;
                 ui.horizontal(|ui| {
                     egui::menu::menu_button(
                         ui,
@@ -2540,11 +2820,18 @@ impl UiApp {
                                 crear_poligono = true;
                                 ui.close_menu();
                             }
+                            if ui.button(self.tx().nuevo_plano).clicked() {
+                                crear_plano = true;
+                                ui.close_menu();
+                            }
                         },
                     );
                 });
                 if crear_poligono {
                     self.crear_borrador_poligono(state);
+                }
+                if crear_plano {
+                    self.crear_plano_con_capa(state);
                 }
 
                 ui.separator();
@@ -2552,6 +2839,10 @@ impl UiApp {
                 ui.separator();
 
                 if state.formas.is_empty() {
+                    return;
+                }
+                if state.plano_de_forma(state.forma_activa).is_some() {
+                    ui.label(egui::RichText::new(self.tx().capas_en_planos).color(TEXTO_SUAVE));
                     return;
                 }
                 let a = state.forma_activa;
@@ -2807,9 +3098,20 @@ impl UiApp {
                 encabezado(ui, self.tx().agrupaciones);
                 ui.separator();
 
-                // Lista de grupos
+                // Lista de grupos normales. Los planos viven en su propia
+                // subpestaña y no deben aparecer aquí.
+                let indices: Vec<usize> = (0..state.grupos.len())
+                    .filter(|&i| !state.grupos[i].es_plano)
+                    .collect();
+                if !indices.contains(&self.grupo_activo)
+                    && let Some(&i) = indices.first()
+                {
+                    self.grupo_activo = i;
+                }
+
                 let mut borrar: Option<usize> = None;
-                for (i, grupo) in state.grupos.iter().enumerate() {
+                for &i in &indices {
+                    let grupo = &state.grupos[i];
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(self.grupo_activo == i, &grupo.nombre)
@@ -2831,11 +3133,15 @@ impl UiApp {
 
                 ui.separator();
 
-                if state.grupos.is_empty() {
+                if indices.is_empty() {
                     ui.label(self.tx().ninguno);
                     return;
                 }
-                let g = self.grupo_activo.min(state.grupos.len() - 1);
+                let g = if indices.contains(&self.grupo_activo) {
+                    self.grupo_activo
+                } else {
+                    indices[0]
+                };
                 self.grupo_activo = g;
                 let grupo = &mut state.grupos[g];
 
@@ -3034,7 +3340,8 @@ impl UiApp {
                 // Añadir formas del grupo (las que no tienen grupo)
                 ui.label(self.tx().anadir_a_grupo);
                 for fi in 0..state.formas.len() {
-                    if state.formas[fi].grupo.is_none() {
+                    // Las capas de un plano no se meten en grupos normales.
+                    if state.formas[fi].grupo.is_none() && state.plano_de_forma(fi).is_none() {
                         ui.horizontal(|ui| {
                             ui.label(&state.formas[fi].nombre);
                             if ui.button("+").clicked() {
@@ -3048,6 +3355,262 @@ impl UiApp {
 
                 ui.separator();
                 ui.separator();
+            });
+    }
+
+    // -- Planos: grupos con capas de polígonos planos -----------------------
+
+    /// Pantalla de la subpestaña Planos.
+    fn ui_planos(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
+        ui.spacing_mut().interact_size.y = 28.0;
+        if let Some(borrador) = self.poligono_borrador.clone()
+            && borrador.destino_plano.is_some()
+        {
+            self.ui_borrador_poligono(ui, state, borrador);
+            return;
+        }
+        if let Some(i) = self.poligono_editando
+            && i < state.formas.len()
+            && state.plano_de_forma(i).is_some()
+        {
+            self.ui_editar_poligono(ui, state, i);
+            return;
+        }
+        self.ui_lista_planos(ui, state);
+    }
+
+    fn ui_lista_planos(&mut self, ui: &mut egui::Ui, state: &mut SharedState) {
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
+            .show(ui, |ui| {
+                encabezado(ui, self.tx().planos);
+                ui.label(egui::RichText::new(self.tx().planos_ayuda).color(TEXTO_SUAVE));
+                ui.separator();
+
+                let planos: Vec<usize> = (0..state.grupos.len())
+                    .filter(|&g| state.grupos[g].es_plano)
+                    .collect();
+
+                let mut borrar_plano: Option<usize> = None;
+                for &g in &planos {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.plano_sel == Some(g), &state.grupos[g].nombre)
+                            .clicked()
+                        {
+                            self.plano_sel = Some(g);
+                        }
+                        let n = state.formas.iter().filter(|f| f.grupo == Some(g)).count();
+                        let etiqueta = if n == 1 {
+                            self.tx().capa
+                        } else {
+                            self.tx().capas
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{} {}", n, etiqueta)).color(TEXTO_SUAVE),
+                        );
+                        if ui.button("X").clicked() {
+                            borrar_plano = Some(g);
+                        }
+                    });
+                }
+                if let Some(g) = borrar_plano {
+                    self.borrado_pendiente = Some(BorradoPendiente::Plano(g));
+                }
+                if ui.button(self.tx().nuevo_plano).clicked() {
+                    self.crear_plano_con_capa(state);
+                }
+
+                ui.separator();
+
+                if planos.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(self.tx().dibuja_plano).color(TEXTO_SUAVE));
+                    });
+                    return;
+                }
+                if self.plano_sel.is_none_or(|g| !state.es_plano(g)) {
+                    self.plano_sel = Some(planos[0]);
+                }
+                let g = self.plano_sel.unwrap_or(planos[0]);
+                if !state.es_plano(g) {
+                    return;
+                }
+
+                // Nombre y transformación del plano (se aplica a sus capas).
+                encabezado(ui, &state.grupos[g].nombre.clone());
+                ui.horizontal(|ui| {
+                    ui.label(self.tx().nombre);
+                    ui.text_edit_singleline(&mut state.grupos[g].nombre);
+                });
+
+                subencabezado(ui, self.tx().posicion);
+                ui.horizontal(|ui| {
+                    let change =
+                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
+                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+                    for (eje, valor) in state.grupos[g].posicion.iter_mut().enumerate() {
+                        ui.label(etiquetas[eje]);
+                        if self.btn_repeat(ui, "−") {
+                            change(valor, -PASO_POSICION);
+                        }
+                        ui.add(egui::DragValue::new(valor).speed(0.05).range(-10.0..=10.0));
+                        if self.btn_repeat(ui, "+") {
+                            change(valor, PASO_POSICION);
+                        }
+                    }
+                });
+
+                subencabezado(ui, self.tx().rotacion);
+                let mut rot_deg = [
+                    state.grupos[g].rotacion[0].to_degrees(),
+                    state.grupos[g].rotacion[1].to_degrees(),
+                    state.grupos[g].rotacion[2].to_degrees(),
+                ];
+                let old_rot = rot_deg;
+                ui.horizontal(|ui| {
+                    let change =
+                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 10.0).round() / 10.0;
+                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+                    for (eje, valor) in rot_deg.iter_mut().enumerate() {
+                        ui.label(etiquetas[eje]);
+                        if self.btn_repeat(ui, "−") {
+                            change(valor, -PASO_ROTACION);
+                        }
+                        ui.add(
+                            egui::DragValue::new(valor)
+                                .speed(0.5)
+                                .range(-180.0..=180.0)
+                                .suffix("°"),
+                        );
+                        if self.btn_repeat(ui, "+") {
+                            change(valor, PASO_ROTACION);
+                        }
+                    }
+                });
+                if rot_deg != old_rot {
+                    state.grupos[g].rotacion = [
+                        rot_deg[0].to_radians(),
+                        rot_deg[1].to_radians(),
+                        rot_deg[2].to_radians(),
+                    ];
+                    state.dirty = true;
+                }
+
+                subencabezado(ui, self.tx().escala);
+                let old_escala = state.grupos[g].escala;
+                ui.horizontal(|ui| {
+                    let change =
+                        |v: &mut f32, delta: f32| *v = ((*v + delta) * 100.0).round() / 100.0;
+                    let etiquetas = [self.tx().x, self.tx().y, self.tx().z];
+                    for (eje, valor) in state.grupos[g].escala.iter_mut().enumerate() {
+                        ui.label(etiquetas[eje]);
+                        if self.btn_repeat(ui, "−") {
+                            change(valor, -PASO_ESCALA);
+                        }
+                        ui.add(egui::DragValue::new(valor).speed(0.01).range(0.1..=10.0));
+                        if self.btn_repeat(ui, "+") {
+                            change(valor, PASO_ESCALA);
+                        }
+                    }
+                });
+                if state.grupos[g].escala != old_escala {
+                    state.dirty = true;
+                }
+
+                ui.separator();
+                subencabezado(ui, self.tx().color);
+                ui.horizontal_wrapped(|ui| {
+                    // Muestra grande del color actual, para saber con qué se
+                    // van a rellenar las capas.
+                    let (_, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
+                    ui.painter().rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgb(state.color[0], state.color[1], state.color[2]),
+                    );
+                    ui.painter()
+                        .rect_stroke(rect, 2.0, egui::Stroke::new(2.0_f32, ACENTO));
+                    for &c in &state.paleta {
+                        let color = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                        let (id, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
+                        let resp = ui.interact(rect, id, egui::Sense::click());
+                        ui.painter().rect_filled(rect, 2.0, color);
+                        let borde = if state.color == c { ACENTO } else { BORDE };
+                        ui.painter()
+                            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, borde));
+                        if resp.clicked() {
+                            state.color = c;
+                        }
+                    }
+                });
+
+                ui.separator();
+                subencabezado(ui, self.tx().capas);
+                let capas: Vec<usize> = (0..state.formas.len())
+                    .filter(|&i| state.formas[i].grupo == Some(g))
+                    .collect();
+                if capas.is_empty() {
+                    ui.label(self.tx().ninguno);
+                }
+                let mut editar: Option<usize> = None;
+                let mut borrar_capa: Option<usize> = None;
+                let mut rellenar: Option<usize> = None;
+                for &i in &capas {
+                    ui.horizontal(|ui| {
+                        let c = state.formas[i]
+                            .pixeles
+                            .first()
+                            .and_then(|p| p.get(0..4))
+                            .map(|p| [p[0], p[1], p[2], 255])
+                            .unwrap_or([255, 255, 255, 255]);
+                        let (id, rect) = ui.allocate_space(egui::vec2(18.0, 18.0));
+                        let resp = ui.interact(rect, id, egui::Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            2.0,
+                            egui::Color32::from_rgb(c[0], c[1], c[2]),
+                        );
+                        ui.painter()
+                            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, BORDE));
+                        if resp.clicked() {
+                            state.color = c;
+                        }
+                        if ui
+                            .selectable_label(state.forma_activa == i, &state.formas[i].nombre)
+                            .clicked()
+                        {
+                            state.forma_activa = i;
+                        }
+                        if ui.button(self.tx().editar_poligono).clicked() {
+                            editar = Some(i);
+                        }
+                        if ui.button(self.tx().rellenar).clicked() {
+                            rellenar = Some(i);
+                        }
+                        if ui.button("X").clicked() {
+                            borrar_capa = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = rellenar {
+                    let color = state.color;
+                    state.rellenar_forma(i, color);
+                }
+                if let Some(i) = borrar_capa {
+                    self.borrado_pendiente = Some(BorradoPendiente::Capa(i));
+                }
+                if let Some(i) = editar {
+                    self.abrir_editor_poligono(state, i);
+                    self.plano_sel = Some(g);
+                    self.subtab = 3;
+                }
+
+                ui.add_space(8.0);
+                if boton_primario(ui, self.tx().anadir_capa).clicked() {
+                    self.crear_borrador_capa(state, g);
+                }
             });
     }
 
@@ -3080,6 +3643,7 @@ impl UiApp {
             profundidad: 1.0,
             cerrado: false,
             error: None,
+            destino_plano: None,
         });
         self.poligono_vista = 2.5;
         self.poligono_centro = [0.0, 0.0];
@@ -3105,6 +3669,37 @@ impl UiApp {
         // la posición de la forma: queda donde se dibujó, pero gira sobre sí
         // misma.
         let (relativos, centro) = FormaData::contorno_centrado(&borrador.puntos);
+
+        // Si el borrador era una capa, la forma nace plana (grosor 0), dentro
+        // del grupo del plano y con su Z de apilado.
+        if let Some(g) = borrador
+            .destino_plano
+            .filter(|&g| state.grupos.get(g).is_some_and(|gr| gr.es_plano))
+        {
+            let grupo = state.grupos[g].clone();
+            let local_centro = plano_a_local(&grupo, centro);
+            let mut forma =
+                FormaData::nuevo_poligono(relativos, 0.0, state.tex_size, borrador.nombre);
+            forma.grupo = Some(g);
+            forma.posicion = [local_centro[0], local_centro[1], state.siguiente_z_capa(g)];
+            // Cada capa nace rellena con el color elegido en el lienzo.
+            let color = state.color;
+            if let Some(cara) = forma.pixeles.first_mut() {
+                for px in cara.as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&color);
+                }
+            }
+            state.formas.push(forma);
+            state.forma_activa = state.formas.len() - 1;
+            state.shape_dirty = true;
+            state.dirty = true;
+
+            self.poligono_borrador = None;
+            self.poligono_editando = Some(state.forma_activa);
+            self.plano_sel = Some(g);
+            return;
+        }
+
         let mut forma = FormaData::nuevo_poligono(
             relativos,
             borrador.profundidad,
@@ -3121,21 +3716,82 @@ impl UiApp {
         self.poligono_editando = Some(state.forma_activa);
     }
 
+    /// Nombre libre para una capa: «Capa 1», «Capa 2»… dentro de un plano.
+    fn siguiente_nombre_capa(&self, state: &SharedState, g: usize) -> String {
+        let base = self.tx().capa;
+        let mut n = 1;
+        loop {
+            let candidato = format!("{} {}", base, n);
+            let usado = state
+                .formas
+                .iter()
+                .any(|f| f.grupo == Some(g) && f.nombre == candidato);
+            if !usado {
+                return candidato;
+            }
+            n += 1;
+        }
+    }
+
+    /// Crea un plano vacío y abre el borrador de su capa base.
+    fn crear_plano_con_capa(&mut self, state: &mut SharedState) {
+        let g = state.crear_plano();
+        self.plano_sel = Some(g);
+        self.crear_borrador_capa(state, g);
+        state.dirty = true;
+    }
+
+    /// Empieza a dibujar una capa nueva para el plano `g`.
+    fn crear_borrador_capa(&mut self, state: &mut SharedState, g: usize) {
+        if !state.es_plano(g) {
+            return;
+        }
+        let nombre = self.siguiente_nombre_capa(state, g);
+        self.poligono_editando = None;
+        self.poligono_borrador = Some(BorradorPoligono {
+            nombre,
+            puntos: Vec::new(),
+            profundidad: 0.0,
+            cerrado: false,
+            error: None,
+            destino_plano: Some(g),
+        });
+        self.poligono_vista = 2.5;
+        self.poligono_centro = [state.grupos[g].posicion[0], state.grupos[g].posicion[1]];
+        self.poligono_ajuste = 0.25;
+        self.poligono_vertice = None;
+        self.subtab = 3;
+    }
+
     /// Abre el editor de un polígono que ya existe y ajusta la vista a su
     /// tamaño para que quepa entero en el lienzo.
     fn abrir_editor_poligono(&mut self, state: &mut SharedState, i: usize) {
         self.poligono_borrador = None;
         self.poligono_editando = Some(i);
         state.forma_activa = i;
-        let extension = state.formas[i]
-            .poligono_puntos
-            .iter()
-            .fold(0.0f32, |m, p| m.max(p[0].abs()).max(p[1].abs()))
-            * state.formas[i].poligono_escala.max(0.01);
+        let forma = &state.formas[i];
+        let escala = forma.poligono_escala.max(0.01);
+        let centro_local = [forma.posicion[0], forma.posicion[1]];
+        // Las capas viven en coordenadas locales del plano, pero el lienzo
+        // trabaja en coordenadas del mundo.
+        let grupo = state.plano_de_forma(i).map(|g| state.grupos[g].clone());
+        let a_mundo = |p: [f32; 2]| match &grupo {
+            Some(g) => plano_a_mundo(g, p),
+            None => p,
+        };
+        let centro_mundo = a_mundo(centro_local);
+        let extension = forma.poligono_puntos.iter().fold(0.0f32, |m, p| {
+            let mundo = a_mundo([
+                centro_local[0] + p[0] * escala,
+                centro_local[1] + p[1] * escala,
+            ]);
+            m.max((mundo[0] - centro_mundo[0]).abs())
+                .max((mundo[1] - centro_mundo[1]).abs())
+        });
         self.poligono_vista = (extension * 1.2).max(1.0);
         // El lienzo muestra coordenadas del mundo; se centra en el polígono
         // para que se vea entero aunque se dibujara lejos del origen.
-        self.poligono_centro = [state.formas[i].posicion[0], state.formas[i].posicion[1]];
+        self.poligono_centro = centro_mundo;
         self.poligono_vertice = None;
     }
 
@@ -3147,7 +3803,11 @@ impl UiApp {
             return;
         }
         if let Some(i) = self.poligono_editando {
-            if i < state.formas.len() && state.formas[i].tipo == FormaTipo::Poligono {
+            // Las capas se editan en su propia subpestaña, no aquí.
+            if i < state.formas.len()
+                && state.formas[i].tipo == FormaTipo::Poligono
+                && state.plano_de_forma(i).is_none()
+            {
                 self.ui_editar_poligono(ui, state, i);
                 return;
             }
@@ -3164,7 +3824,10 @@ impl UiApp {
                 ui.separator();
 
                 let indices: Vec<usize> = (0..state.formas.len())
-                    .filter(|&i| state.formas[i].tipo == FormaTipo::Poligono)
+                    .filter(|&i| {
+                        state.formas[i].tipo == FormaTipo::Poligono
+                            && state.plano_de_forma(i).is_none()
+                    })
                     .collect();
 
                 if indices.is_empty() {
@@ -3214,9 +3877,14 @@ impl UiApp {
     }
 
     /// Cabecera común de los dos lienzos de polígono (borrador y edición).
-    fn cabecera_poligono(&self, ui: &mut egui::Ui, nombre: &str) {
+    fn cabecera_poligono(&self, ui: &mut egui::Ui, nombre: &str, es_capa: bool) {
         encabezado(ui, nombre);
-        ui.label(egui::RichText::new(self.tx().dibuja_poligono).color(TEXTO_SUAVE));
+        let ayuda = if es_capa {
+            self.tx().dibuja_capa
+        } else {
+            self.tx().dibuja_poligono
+        };
+        ui.label(egui::RichText::new(ayuda).color(TEXTO_SUAVE));
         ui.add_space(4.0);
     }
 
@@ -3253,7 +3921,7 @@ impl UiApp {
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
             .show(ui, |ui| {
-                self.cabecera_poligono(ui, &borrador.nombre);
+                self.cabecera_poligono(ui, &borrador.nombre, borrador.destino_plano.is_some());
 
                 let mut puntos = borrador.puntos.clone();
                 let acciones = self.editor_contorno(ui, &mut puntos, borrador.cerrado, true);
@@ -3272,7 +3940,10 @@ impl UiApp {
                 ui.add_space(4.0);
                 self.resumen_contorno(ui, borrador.puntos.len());
 
-                self.param_f32_rango(ui, self.tx().grosor, &mut borrador.profundidad, 0.0);
+                // Una capa siempre es plana (grosor 0): no se ofrece grosor.
+                if borrador.destino_plano.is_none() {
+                    self.param_f32_rango(ui, self.tx().grosor, &mut borrador.profundidad, 0.0);
+                }
 
                 self.fila_ajuste(ui);
 
@@ -3324,13 +3995,21 @@ impl UiApp {
         let mut puntos = state.formas[i].poligono_puntos.clone();
         let mut profundidad = state.formas[i].poligono_profundidad;
         let mut escala = state.formas[i].poligono_escala.max(0.01);
-        let posicion = state.formas[i].posicion;
+        // Centro del contorno en coordenadas locales (del mundo para un
+        // polígono suelto, del plano para una capa).
+        let posicion = [state.formas[i].posicion[0], state.formas[i].posicion[1]];
+        let es_capa = state.plano_de_forma(i).is_some();
+        let grupo = state.plano_de_forma(i).map(|g| state.grupos[g].clone());
+        let a_mundo = |p: [f32; 2]| match &grupo {
+            Some(g) => plano_a_mundo(g, p),
+            None => p,
+        };
         // El lienzo trabaja en coordenadas del mundo: muestra exactamente lo
         // que se dibujó antes de confirmar. Así la cuadrícula no cambia de
         // sitio ni los vértices se salen de sus líneas.
         let mut visibles: Vec<[f32; 2]> = puntos
             .iter()
-            .map(|p| [posicion[0] + p[0] * escala, posicion[1] + p[1] * escala])
+            .map(|p| a_mundo([posicion[0] + p[0] * escala, posicion[1] + p[1] * escala]))
             .collect();
         let antes = visibles.clone();
         let mut salir = false;
@@ -3340,13 +4019,15 @@ impl UiApp {
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().screen_rect().height() - 220.0).max(160.0))
             .show(ui, |ui| {
-                if ui
-                    .button(format!("← {}", self.tx().volver_poligonos))
-                    .clicked()
-                {
+                let volver = if es_capa {
+                    self.tx().volver_planos
+                } else {
+                    self.tx().volver_poligonos
+                };
+                if ui.button(format!("← {}", volver)).clicked() {
                     salir = true;
                 }
-                self.cabecera_poligono(ui, &nombre);
+                self.cabecera_poligono(ui, &nombre, es_capa);
 
                 // Un polígono existente siempre está cerrado; se puede seguir
                 // editando (arrastrar, añadir y borrar vértices).
@@ -3359,17 +4040,23 @@ impl UiApp {
                 ui.add_space(4.0);
                 self.resumen_contorno(ui, visibles.len());
 
-                if self.param_f32_rango(ui, self.tx().grosor, &mut profundidad, 0.0) {
+                // Una capa siempre es plana: su grosor no se edita aquí.
+                if !es_capa && self.param_f32_rango(ui, self.tx().grosor, &mut profundidad, 0.0) {
                     cambio = true;
                 }
                 if self.param_f32(ui, self.tx().escala, &mut escala) {
                     cambio = true;
                     // Al cambiar el tamaño, la vista se ajusta para que el
                     // contorno siga entrando entero en el lienzo.
+                    let factor_plano = grupo
+                        .as_ref()
+                        .map(|g| g.escala[0].abs().max(g.escala[1].abs()))
+                        .unwrap_or(1.0);
                     let extension = puntos
                         .iter()
                         .fold(0.0f32, |m, p| m.max(p[0].abs()).max(p[1].abs()))
-                        * escala;
+                        * escala
+                        * factor_plano;
                     self.poligono_vista = (extension * 1.2).max(1.0);
                 }
 
@@ -3384,10 +4071,20 @@ impl UiApp {
         let valido = error_contorno.is_none();
         let contorno_cambiado = visibles != antes && valido;
         if contorno_cambiado {
-            // De coordenadas del mundo a la silueta base.
+            // Del mundo a la silueta base: primero al espacio local del plano
+            // (si es una capa) y después al centro/escala del contorno.
             let base: Vec<[f32; 2]> = visibles
                 .iter()
-                .map(|p| [(p[0] - posicion[0]) / escala, (p[1] - posicion[1]) / escala])
+                .map(|p| {
+                    let local = match &grupo {
+                        Some(g) => plano_a_local(g, *p),
+                        None => *p,
+                    };
+                    [
+                        (local[0] - posicion[0]) / escala,
+                        (local[1] - posicion[1]) / escala,
+                    ]
+                })
                 .collect();
             puntos = normalizar_contorno(&base);
             cambio = true;
@@ -3406,7 +4103,8 @@ impl UiApp {
                 state.formas[i].posicion[0] = posicion[0] + centro[0] * escala;
                 state.formas[i].posicion[1] = posicion[1] + centro[1] * escala;
             }
-            state.formas[i].poligono_profundidad = profundidad;
+            // Las capas no pierden su grosor 0 aunque el código pase por aquí.
+            state.formas[i].poligono_profundidad = if es_capa { 0.0 } else { profundidad };
             state.formas[i].poligono_escala = escala.clamp(0.05, 5.0);
             state.formas[i].refrescar_poligono(state.tex_size);
             state.formas[i].revision = state.formas[i].revision.wrapping_add(1);
@@ -3849,6 +4547,8 @@ impl UiApp {
                                 let tipo = match elem {
                                     ElementoPapelera::Forma(_) => self.tx().forma,
                                     ElementoPapelera::Grupo(_) => self.tx().agrupaciones,
+                                    ElementoPapelera::Capa(_) => self.tx().capa,
+                                    ElementoPapelera::Plano(_) => self.tx().planos,
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(format!("{}: {}", tipo, elem.nombre()));
@@ -3945,6 +4645,7 @@ mod tests {
             poligono_vista: 2.5,
             poligono_centro: [0.0, 0.0],
             poligono_vertice: None,
+            plano_sel: None,
         }
     }
 
@@ -4324,5 +5025,130 @@ mod tests {
             1,
             "un plano no tiene lados"
         );
+    }
+
+    #[test]
+    fn una_capa_nace_plana_dentro_de_su_plano() {
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        state.color = [10, 200, 30, 255];
+
+        app.crear_plano_con_capa(&mut state);
+        let g = app.plano_sel.expect("el plano debe quedar seleccionado");
+        assert!(state.grupos[g].es_plano);
+        assert!(app.poligono_borrador.as_ref().unwrap().destino_plano == Some(g));
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+
+        let capa = state.formas.last().unwrap();
+        assert!(capa.poligono_plano());
+        assert_eq!(capa.grupo, Some(g));
+        assert_eq!(capa.posicion[2], 0.0);
+        assert_eq!(capa.pixeles.len(), 1);
+        assert_eq!(&capa.pixeles[0][0..4], &[10, 200, 30, 255]);
+        assert_eq!(state.plano_de_forma(state.formas.len() - 1), Some(g));
+
+        // La segunda capa se apila encima y recibe otro nombre.
+        app.crear_borrador_capa(&mut state, g);
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5]];
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+        let segunda = state.formas.last().unwrap();
+        assert_eq!(segunda.nombre, "Capa 2");
+        assert_eq!(segunda.grupo, Some(g));
+        assert!((segunda.posicion[2] - PASO_CAPA).abs() < 1e-6);
+    }
+
+    #[test]
+    fn borrar_y_restaurar_un_plano_conserva_sus_capas() {
+        let mut app = app_de_prueba();
+        {
+            let mut state = app.state.lock().unwrap();
+            state
+                .formas
+                .push(FormaData::new(FormaTipo::Cubo, 8, "suelta".into()));
+            let g = state.crear_plano();
+            for extremo in [1.0f32, 2.0] {
+                let mut capa = FormaData::nuevo_poligono(
+                    simplified_core::contorno_cuadrado_por_defecto(),
+                    0.0,
+                    8,
+                    format!("Capa {extremo}"),
+                );
+                capa.grupo = Some(g);
+                capa.posicion = [0.0, 0.0, state.siguiente_z_capa(g)];
+                state.formas.push(capa);
+            }
+        }
+
+        app.borrar_elemento(BorradoPendiente::Plano(0));
+        {
+            let st = app.state.lock().unwrap();
+            assert_eq!(st.grupos.len(), 0, "el plano sale de la escena");
+            assert_eq!(st.formas.len(), 2, "solo quedan las formas sueltas");
+            assert_eq!(st.papelera.len(), 1);
+            assert_eq!(st.papelera[0].nombre(), "Plano 1");
+        }
+
+        let mut st = app.state.lock().unwrap();
+        restaurar_de_papelera(&mut st, 0);
+        assert_eq!(st.grupos.len(), 1);
+        assert!(st.grupos[0].es_plano);
+        let capas: Vec<&FormaData> = st.formas.iter().filter(|f| f.grupo == Some(0)).collect();
+        assert_eq!(capas.len(), 2);
+        assert!(capas.iter().all(|f| f.poligono_plano()));
+    }
+
+    #[test]
+    fn rellenar_una_capa_cambia_su_color_y_su_revision() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let antes = state.formas[0].revision;
+        assert!(state.rellenar_forma(0, [5, 6, 7, 255]));
+        assert_eq!(&state.formas[0].pixeles[0][0..4], &[5, 6, 7, 255]);
+        assert_eq!(state.formas[0].revision, antes + 1);
+        assert!(state.dirty);
+        assert!(!state.rellenar_forma(99, [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn la_subpestana_planos_se_dibuja_sin_panicos() {
+        let ctx = egui::Context::default();
+        let mut app = app_de_prueba();
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+
+        let dibujar = |app: &mut UiApp, state: &mut SharedState| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.ui_planos(ui, state));
+            });
+        };
+
+        // Sin planos.
+        dibujar(&mut app, &mut state);
+
+        // Plano vacío seleccionado.
+        let g = state.crear_plano();
+        app.plano_sel = Some(g);
+        dibujar(&mut app, &mut state);
+
+        // Borrador de capa y capa ya creada.
+        app.crear_borrador_capa(&mut state, g);
+        app.poligono_borrador.as_mut().unwrap().puntos =
+            vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+        dibujar(&mut app, &mut state);
+        {
+            let b = app.poligono_borrador.as_mut().unwrap();
+            b.puntos = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            b.cerrado = true;
+        }
+        app.confirmar_poligono(&mut state);
+        dibujar(&mut app, &mut state);
+        assert_eq!(state.formas.len(), 2);
     }
 }

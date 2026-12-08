@@ -335,20 +335,25 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Persistencia**: `VERSION_PROYECTO = 5`. Un proyecto v3 con un polígono sin campos se migra al cuadrado por defecto de 1×1, grosor 1.0 y escala 1.0. `huella()` incluye el contorno, el grosor y la escala para que undo/redo detecte los cambios.
 - **Verificación**: `cargo build`, `cargo clippy --offline --workspace --all-targets` (0 avisos) y `cargo test --offline --workspace` (**70 tests**: 13 core + 15 geometry + 16 io + 2 materials + 16 app + 8 render).
 
-## Planos 2D (fase 1 completada)
-- **Idea («Dibujar Planos»)**: crear planos con la forma que el usuario dibuje (la Extrusión sin grosor) y apilarlos en **capas** (esclerótica → iris → pupila) para arte 2D dentro del visor: ojos, estilo Paper Mario, novelas gráficas. Se hará en 3 fases y la 1 ya está.
+## Planos 2D (fases 1 y 2 completadas)
+- **Idea («Dibujar Planos»)**: crear planos con la forma que el usuario dibuje (la Extrusión sin grosor) y apilarlos en **capas** (esclerótica → iris → pupila) para arte 2D dentro del visor: ojos, estilo Paper Mario, novelas gráficas. Se hará en 3 fases; las fases 1 y 2 ya están.
 - **Fase 1 (hecha)**: un polígono con `poligono_profundidad = 0.0` es un plano.
   - `mallas_poligono` acepta grosor `0.0` y devuelve **una sola malla** (la tapa frontal) en `Z = 0`; el grosor negativo sigue rechazado.
   - `FormaData::poligono_plano()` centraliza la regla (`tipo == Poligono && grosor <= 0`); `num_caras()` devuelve **1** y `refrescar_poligono()` deja un solo `pixeles`.
   - El visor desactiva el culling (`descartar_caras`) igual que con `FormaTipo::Plano`, y el shader PBR invierte la normal con `gl_FrontFacing` para que el plano se vea y se ilumine por los dos lados.
   - El GLB marca el material como `doubleSided`.
   - En el editor de Extrusión el control «Grosor» admite **0.0** (`param_f32_rango`) y el texto de ayuda explica que 0 = plano.
-- **Fase 2 (pendiente)**: sección **Planos** con lienzo y lista propios, capas ordenadas (cada una con su contorno y color) y una entrada en el menú **+** para añadir un plano a la lista de Formas.
+- **Fase 2 (hecha)**: un **plano** es un `GrupoData` normal con `es_plano: bool` (serde `default = false`), y sus **capas** son formas `FormaTipo::Poligono` con grosor `0.0` y `grupo = Some(índice)`.
+  - **Modelo**: no hay struct nuevo. `SharedState` gana `plano_sel: Option<usize>` y los helpers `crear_plano()` (nombre «Plano N»), `es_plano()`, `plano_de_forma()`, `siguiente_z_capa()` y `rellenar_forma()`. Cada capa se apila en **Z local** del grupo con `PASO_CAPA = 0.02`. El renderer ya componía `matriz_grupo * matriz_forma`, así que las capas heredan la transformación del plano sin tocar `simplified-render`.
+  - **UI**: cuarta subpestaña **Planos** (`subtab = 3`, `ui_planos`) con lista de planos y, para el seleccionado, transformación (posición/rotación/escala), paleta de color y lista de capas (muestra de color, editar, rellenar, borrar). El lienzo reutiliza `ui_borrador_poligono`/`ui_editar_poligono` con grosor fijo `0.0`. La entrada **«Nuevo plano»** del menú **+** crea el grupo y abre un borrador para la capa base. Las capas se ocultan de las listas de Formas/Extrusión y los paneles de Agrupaciones; se editan solo desde Planos.
+  - **Coordenadas del lienzo**: `plano_a_local`/`plano_a_mundo` convierten entre mundo y el espacio local del plano (traslación, rotación Z y escala XY). Las rotaciones X/Y no se representan en el lienzo 2D.
+  - **Papelera**: `ElementoPapelera::Capa` y `ElementoPapelera::Plano`; borrar un plano mueve también todas sus capas y restaurarlo las recupera. Igual que con las formas, no se permite dejar la escena sin nada (`no_se_puede_borrar_ultima`).
+  - **Persistencia**: `VERSION_PROYECTO = 6`; `migrar_extras` añade `es_plano: false` a los grupos v5 y anteriores. `huella()` incluye `es_plano` para que undo/redo detecte el cambio de tipo de grupo.
 - **Fase 3 (pendiente)**: reordenar/duplicar/ocultar capas y separación automática entre ellas para evitar el parpadeo (*z-fighting*).
 - **Decisión**: los planos quedan fijos mirando al frente; el modo *billboard* (mirar siempre a la cámara) queda para más adelante.
-- **Verificación**: 74 tests (14 core + 16 geometry + 17 io + 2 materials + 17 app + 8 render), clippy y fmt en verde.
+- **Verificación**: 82 tests (16 core + 16 geometry + 19 io + 2 materials + 21 app + 8 render), clippy y fmt en verde.
 
 ## Ideas en espera (no implementar todavía)
-- **Planos 2D con capas**: ver la sección «Planos 2D»; la fase 1 (polígono sin grosor) ya está hecha y faltan las fases 2 y 3.
+- **Planos 2D con capas**: ver la sección «Planos 2D»; las fases 1 y 2 ya están hechas y falta la fase 3 (reordenar, duplicar, ocultar y separar capas).
 - **Extrusión en el suelo (plano X/Z)**: la subpestaña Extrusión ya dibuja en X/Y y extruye en Z. Falta poder elegir el plano X/Z para siluetas vistas desde arriba.
 - **Polígonos libres en 3D** (mover vértices en el espacio): variante avanzada, mucho más trabajo; solo si algún día se pide.
