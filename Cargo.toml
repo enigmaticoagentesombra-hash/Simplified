@@ -2,10 +2,12 @@
 resolver = "3"
 members = [
     "apps/simplified-modeler",
+    "apps/simplified-animator",
     "crates/simplified-geometry",
     "crates/simplified-core",
     "crates/simplified-io",
     "crates/simplified-materials",
     "crates/simplified-render",
+    "crates/simplified-ui",
 ]
 default-members = ["apps/simplified-modeler"]

@@ -6,6 +6,7 @@
 //! - `simplified-io`: leer y escribir proyectos `.glb`.
 //! - `simplified-materials`: shader PBR del visor.
 //! - `simplified-render`: texturas, mallas, grupos y cielo del visor.
+//! - `simplified-ui`: tema, botones y diálogo de archivos compartidos.
 //!
 //! Para orientarse, el orden es:
 //!
@@ -26,9 +27,14 @@ use simplified_core::{
 };
 use simplified_io::{
     Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
-    guardar_ajustes, importar_glb, sanitize_filename,
+    guardar_ajustes, importar_glb,
 };
 use simplified_render::{CamaraOrbital, Escena, RaizEscena, Renderer};
+use simplified_ui::{
+    ACENTO, AVISO, AccionDialogo, BORDE, DialogoArchivo, ENTRADA, ModoDialogo, PELIGRO,
+    SUPERFICIE_ALT, TEXTO, TEXTO_SUAVE, TextosDialogo, boton_pestana, boton_primario,
+    configurar_estilo, encabezado, subencabezado,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -494,16 +500,10 @@ impl SharedState {
 }
 
 /// Carpeta donde se guardan los proyectos: `simplified_proyectos`, en la raíz
-/// del repositorio.
-///
-/// `env!("CARGO_MANIFEST_DIR")` se resuelve al compilar y deja escrita la ruta
-/// del crate (`apps/simplified-modeler`). Subiendo dos niveles (`../..`) se
-/// llega a la raíz del workspace, donde vive la carpeta de proyectos.
+/// del repositorio. La ruta la resuelve `simplified-ui`, que la comparte con
+/// el animador.
 fn proyectos_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("simplified_proyectos")
+    simplified_ui::carpeta_proyectos()
 }
 
 /// "Ocultar" es solo una ayuda temporal mientras se edita: nunca se guarda.
@@ -685,23 +685,7 @@ fn ajustes_path() -> PathBuf {
 }
 
 fn listar_proyectos() -> Vec<String> {
-    let dir = proyectos_dir();
-    if !dir.is_dir() {
-        return Vec::new();
-    }
-    let mut nombres = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "glb")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            {
-                nombres.push(stem.to_string());
-            }
-        }
-    }
-    nombres.sort();
-    nombres
+    simplified_ui::listar_proyectos()
 }
 
 fn main() {
@@ -830,139 +814,6 @@ enum AccionCapa {
     Rellenar,
     Duplicar,
     Borrar,
-}
-
-/// Modo del diálogo de archivos.
-#[derive(Clone, Copy, PartialEq)]
-enum ModoDialogo {
-    Abrir,
-    Guardar,
-}
-
-/// Lo que el usuario eligió en el diálogo, ya fuera de la ventana.
-enum AccionDialogo {
-    Abrir(PathBuf),
-    Guardar(PathBuf),
-}
-
-/// Una carpeta o un proyecto `.glb` que se puede elegir en el diálogo.
-struct EntradaArchivo {
-    ruta: PathBuf,
-    nombre: String,
-    es_dir: bool,
-}
-
-/// Estado del diálogo de archivos: en qué carpeta está, qué hay dentro y qué
-/// nombre se va a guardar. Se dibuja con egui, sin depender de programas
-/// externos, para que funcione igual en cualquier sistema.
-struct DialogoArchivo {
-    modo: ModoDialogo,
-    dir: PathBuf,
-    entradas: Vec<EntradaArchivo>,
-    nombre: String,
-    seleccion: Option<PathBuf>,
-    confirmar_sobrescritura: bool,
-    error: String,
-}
-
-impl DialogoArchivo {
-    fn nuevo(modo: ModoDialogo, dir: PathBuf, nombre: String) -> Self {
-        let mut dialogo = Self {
-            modo,
-            dir,
-            entradas: Vec::new(),
-            nombre,
-            seleccion: None,
-            confirmar_sobrescritura: false,
-            error: String::new(),
-        };
-        dialogo.recargar();
-        dialogo
-    }
-
-    /// Vuelve a leer la carpeta actual.
-    fn recargar(&mut self) {
-        match listar_para_dialogo(&self.dir) {
-            Ok(entradas) => {
-                self.entradas = entradas;
-                self.error.clear();
-            }
-            Err(e) => {
-                self.entradas.clear();
-                self.error = e;
-            }
-        }
-        self.seleccion = None;
-        self.confirmar_sobrescritura = false;
-    }
-
-    fn entrar(&mut self, dir: PathBuf) {
-        if dir.is_dir() {
-            self.dir = dir;
-            self.recargar();
-        }
-    }
-}
-
-/// Lista las carpetas y los archivos `.glb` de `dir`.
-///
-/// Las carpetas van primero y todo se ordena alfabéticamente, para que el
-/// diálogo sea predecible. Se ocultan los archivos que empiezan por punto.
-fn listar_para_dialogo(dir: &Path) -> Result<Vec<EntradaArchivo>, String> {
-    let lectura =
-        std::fs::read_dir(dir).map_err(|e| format!("No se pudo abrir {}: {}", dir.display(), e))?;
-    let mut entradas = Vec::new();
-    for item in lectura.flatten() {
-        let nombre = item.file_name().to_string_lossy().into_owned();
-        if nombre.starts_with('.') {
-            continue;
-        }
-        let ruta = item.path();
-        let Ok(meta) = item.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            entradas.push(EntradaArchivo {
-                ruta,
-                nombre,
-                es_dir: true,
-            });
-        } else if ruta
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
-        {
-            entradas.push(EntradaArchivo {
-                ruta,
-                nombre,
-                es_dir: false,
-            });
-        }
-    }
-    entradas.sort_by(|a, b| {
-        b.es_dir
-            .cmp(&a.es_dir)
-            .then_with(|| a.nombre.to_lowercase().cmp(&b.nombre.to_lowercase()))
-    });
-    Ok(entradas)
-}
-
-/// Convierte lo que escribe el usuario en un nombre de archivo `.glb` seguro.
-///
-/// Si ya termina en `.glb` (en cualquier combinación de mayúsculas) no lo
-/// duplica; si está vacío usa `mi_proyecto`.
-fn nombre_archivo_glb(entrada: &str) -> String {
-    let texto = entrada.trim();
-    let tallo = match texto.rsplit_once('.') {
-        Some((tallo, extension)) if extension.eq_ignore_ascii_case("glb") => tallo,
-        _ => texto,
-    };
-    let tallo = sanitize_filename(tallo);
-    let tallo = if tallo.is_empty() {
-        "mi_proyecto".to_string()
-    } else {
-        tallo
-    };
-    format!("{}.glb", tallo)
 }
 
 #[derive(Clone, Copy)]
@@ -1445,197 +1296,6 @@ const TEXTS: [Texts; 3] = [
         dibuja_capa: "Dessinez le contour de ce calque. Il est toujours plat (sans épaisseur).",
     },
 ];
-
-// ============================================================
-// Tema visual
-// ============================================================
-// Paleta en un solo sitio: fondo, superficies, textos y acento.
-const FONDO: egui::Color32 = egui::Color32::from_rgb(0x14, 0x16, 0x1b);
-const SUPERFICIE: egui::Color32 = egui::Color32::from_rgb(0x23, 0x27, 0x31);
-const SUPERFICIE_ALT: egui::Color32 = egui::Color32::from_rgb(0x2d, 0x33, 0x3f);
-const ENTRADA: egui::Color32 = egui::Color32::from_rgb(0x10, 0x12, 0x16);
-const BORDE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x3a, 0x48);
-const TEXTO: egui::Color32 = egui::Color32::from_rgb(0xe7, 0xea, 0xf2);
-const TEXTO_SUAVE: egui::Color32 = egui::Color32::from_rgb(0x9b, 0xa4, 0xb4);
-const ACENTO: egui::Color32 = egui::Color32::from_rgb(0x35, 0xd0, 0xdc);
-const ACENTO_OSCURO: egui::Color32 = egui::Color32::from_rgb(0x1d, 0x94, 0x9f);
-const ACENTO_TEXTO: egui::Color32 = egui::Color32::from_rgb(0x06, 0x17, 0x1a);
-const PELIGRO: egui::Color32 = egui::Color32::from_rgb(0xf0, 0x5a, 0x5a);
-const AVISO: egui::Color32 = egui::Color32::from_rgb(0xf5, 0xb0, 0x4b);
-
-/// Aplica el tema oscuro moderno. Se llama una sola vez al arrancar.
-fn configurar_estilo(ctx: &egui::Context) {
-    use egui::style::WidgetVisuals;
-    use egui::{FontFamily, FontId, Margin, Rounding, Shadow, Stroke, TextStyle, Vec2};
-
-    // Inter para el texto normal; si falta algún glifo, egui cae a las
-    // fuentes de siempre. La licencia está en assets/Inter-LICENSE.txt.
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "inter".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/InterVariable.ttf")),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "inter".to_owned());
-    ctx.set_fonts(fonts);
-
-    let mut style = (*ctx.style()).clone();
-    let mut visuals = egui::Visuals::dark();
-
-    visuals.panel_fill = FONDO;
-    visuals.window_fill = SUPERFICIE;
-    visuals.extreme_bg_color = ENTRADA;
-    visuals.faint_bg_color = SUPERFICIE;
-    visuals.code_bg_color = ENTRADA;
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDE);
-    visuals.window_rounding = Rounding::same(12.0);
-    visuals.menu_rounding = Rounding::same(8.0);
-    visuals.window_shadow = Shadow {
-        offset: Vec2::new(0.0, 10.0),
-        blur: 28.0,
-        spread: 0.0,
-        color: egui::Color32::from_black_alpha(150),
-    };
-    visuals.popup_shadow = Shadow {
-        offset: Vec2::new(0.0, 6.0),
-        blur: 18.0,
-        spread: 0.0,
-        color: egui::Color32::from_black_alpha(120),
-    };
-    visuals.selection.bg_fill = ACENTO;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACENTO_TEXTO);
-    visuals.hyperlink_color = ACENTO;
-    visuals.warn_fg_color = AVISO;
-    visuals.error_fg_color = PELIGRO;
-    visuals.slider_trailing_fill = true;
-    visuals.striped = false;
-    visuals.window_highlight_topmost = false;
-    visuals.button_frame = true;
-    visuals.indent_has_left_vline = true;
-
-    let radio = Rounding::same(8.0);
-    visuals.widgets.noninteractive = WidgetVisuals {
-        bg_fill: SUPERFICIE,
-        weak_bg_fill: SUPERFICIE,
-        bg_stroke: Stroke::new(1.0_f32, BORDE),
-        rounding: radio,
-        fg_stroke: Stroke::new(1.0_f32, TEXTO),
-        expansion: 0.0,
-    };
-    visuals.widgets.inactive = WidgetVisuals {
-        bg_fill: SUPERFICIE,
-        weak_bg_fill: SUPERFICIE,
-        bg_stroke: Stroke::new(1.0_f32, BORDE),
-        rounding: radio,
-        fg_stroke: Stroke::new(1.0_f32, TEXTO),
-        expansion: 0.0,
-    };
-    visuals.widgets.hovered = WidgetVisuals {
-        bg_fill: SUPERFICIE_ALT,
-        weak_bg_fill: SUPERFICIE_ALT,
-        bg_stroke: Stroke::new(1.0_f32, ACENTO_OSCURO),
-        rounding: radio,
-        fg_stroke: Stroke::new(1.0_f32, egui::Color32::WHITE),
-        expansion: 0.0,
-    };
-    visuals.widgets.active = WidgetVisuals {
-        bg_fill: ACENTO_OSCURO,
-        weak_bg_fill: ACENTO_OSCURO,
-        bg_stroke: Stroke::new(1.0_f32, ACENTO),
-        rounding: radio,
-        fg_stroke: Stroke::new(1.0_f32, egui::Color32::WHITE),
-        expansion: 0.0,
-    };
-    visuals.widgets.open = visuals.widgets.active;
-    style.visuals = visuals;
-
-    style.spacing.item_spacing = Vec2::new(7.0, 7.0);
-    style.spacing.button_padding = Vec2::new(9.0, 6.0);
-    style.spacing.interact_size = Vec2::new(32.0, 30.0);
-    style.spacing.window_margin = Margin::same(14.0);
-    style.spacing.menu_margin = Margin::same(8.0);
-    style.spacing.indent = 16.0;
-    style.spacing.slider_width = 140.0;
-    style.spacing.combo_width = 120.0;
-    style.spacing.text_edit_width = 150.0;
-    style.spacing.icon_width = 16.0;
-    style.spacing.icon_width_inner = 9.0;
-    style.spacing.icon_spacing = 6.0;
-    style.animation_time = 0.12;
-
-    style.text_styles = [
-        (
-            TextStyle::Heading,
-            FontId::new(21.0, FontFamily::Proportional),
-        ),
-        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
-        (
-            TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
-        ),
-        (
-            TextStyle::Button,
-            FontId::new(14.5, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
-        ),
-    ]
-    .into();
-
-    ctx.set_style(style);
-}
-
-/// Título de sección con una pequeña barra de acento a la izquierda.
-fn encabezado(ui: &mut egui::Ui, texto: &str) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 17.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 1.5, ACENTO);
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(texto).size(19.0).strong().color(TEXTO));
-    });
-    ui.add_space(2.0);
-}
-
-/// Subencabezado suave para agrupar controles dentro de una sección.
-fn subencabezado(ui: &mut egui::Ui, texto: &str) {
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new(texto)
-            .size(13.0)
-            .strong()
-            .color(TEXTO_SUAVE),
-    );
-}
-
-/// Botón de acción principal (Guardar, etc.).
-fn boton_primario(ui: &mut egui::Ui, texto: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(texto).color(ACENTO_TEXTO).strong())
-            .fill(ACENTO)
-            .stroke(egui::Stroke::NONE),
-    )
-}
-
-/// Botón con forma de pestaña o de opción seleccionable.
-fn boton_pestana(ui: &mut egui::Ui, activo: bool, texto: &str) -> egui::Response {
-    let boton = if activo {
-        egui::Button::new(egui::RichText::new(texto).color(ACENTO_TEXTO).strong())
-            .fill(ACENTO)
-            .stroke(egui::Stroke::NONE)
-    } else {
-        egui::Button::new(egui::RichText::new(texto).color(TEXTO_SUAVE))
-    };
-    ui.add(
-        boton
-            .rounding(egui::Rounding::same(8.0))
-            .min_size(egui::vec2(0.0, 30.0)),
-    )
-}
 
 /// Cuánto suma o resta un clic en los botones − / + de la interfaz.
 /// La repetición al mantener pulsado usa estos mismos pasos.
@@ -2125,149 +1785,27 @@ impl UiApp {
             return;
         };
         let tx = *self.tx();
-        let titulo = match dialogo.modo {
-            ModoDialogo::Abrir => tx.abrir_proyecto,
-            ModoDialogo::Guardar => tx.guardar_proyecto,
+        let textos = TextosDialogo {
+            titulo: match dialogo.modo {
+                ModoDialogo::Abrir => tx.abrir_proyecto,
+                ModoDialogo::Guardar => tx.guardar_proyecto,
+            },
+            subir: tx.subir,
+            carpeta_vacia: tx.carpeta_vacia,
+            archivo: tx.archivo,
+            el_archivo_existe: tx.el_archivo_existe,
+            sobrescribir: tx.sobrescribir,
+            abrir: tx.abrir,
+            guardar: tx.guardar,
+            cancelar: tx.cancelar,
         };
 
-        let mut abierto = true;
-        let mut cancelado = false;
-        let mut accion: Option<AccionDialogo> = None;
-        let mut entrar: Option<PathBuf> = None;
-
-        egui::Window::new(titulo)
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(360.0)
-            .max_width(390.0)
-            .open(&mut abierto)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let puede_subir = dialogo.dir.parent().is_some();
-                    if ui
-                        .add_enabled(puede_subir, egui::Button::new(".."))
-                        .on_hover_text(tx.subir)
-                        .clicked()
-                        && let Some(padre) = dialogo.dir.parent()
-                    {
-                        entrar = Some(padre.to_path_buf());
-                    }
-                    ui.label(dialogo.dir.display().to_string());
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        if dialogo.entradas.is_empty() {
-                            ui.label(egui::RichText::new(tx.carpeta_vacia).weak());
-                        }
-                        for entrada in &dialogo.entradas {
-                            // Las carpetas se distinguen por la barra final,
-                            // sin depender de iconos que puedan faltar.
-                            let etiqueta = if entrada.es_dir {
-                                format!("{}/", entrada.nombre)
-                            } else {
-                                entrada.nombre.clone()
-                            };
-                            let seleccionada =
-                                dialogo.seleccion.as_deref() == Some(entrada.ruta.as_path());
-                            let respuesta = ui.selectable_label(seleccionada, etiqueta);
-                            if respuesta.clicked() {
-                                if entrada.es_dir {
-                                    entrar = Some(entrada.ruta.clone());
-                                } else {
-                                    dialogo.seleccion = Some(entrada.ruta.clone());
-                                    dialogo.confirmar_sobrescritura = false;
-                                    if dialogo.modo == ModoDialogo::Guardar
-                                        && let Some(tallo) =
-                                            entrada.ruta.file_stem().and_then(|s| s.to_str())
-                                    {
-                                        dialogo.nombre = tallo.to_string();
-                                    }
-                                }
-                            }
-                            if respuesta.double_clicked()
-                                && !entrada.es_dir
-                                && dialogo.modo == ModoDialogo::Abrir
-                            {
-                                accion = Some(AccionDialogo::Abrir(entrada.ruta.clone()));
-                            }
-                        }
-                    });
-
-                if let Some(dir) = entrar.take() {
-                    dialogo.entrar(dir);
-                }
-
-                if dialogo.modo == ModoDialogo::Guardar {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(tx.archivo);
-                        if ui.text_edit_singleline(&mut dialogo.nombre).changed() {
-                            // Si cambia el nombre, la pregunta de sobrescribir
-                            // vuelve a empezar.
-                            dialogo.confirmar_sobrescritura = false;
-                        }
-                    });
-                }
-
-                if !dialogo.error.is_empty() {
-                    ui.colored_label(egui::Color32::LIGHT_RED, &dialogo.error);
-                }
-
-                if dialogo.modo == ModoDialogo::Guardar && dialogo.confirmar_sobrescritura {
-                    let nombre = nombre_archivo_glb(&dialogo.nombre);
-                    ui.colored_label(
-                        egui::Color32::LIGHT_YELLOW,
-                        tx.el_archivo_existe.replace("{}", &nombre),
-                    );
-                }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let etiqueta = if dialogo.confirmar_sobrescritura {
-                        tx.sobrescribir
-                    } else {
-                        match dialogo.modo {
-                            ModoDialogo::Abrir => tx.abrir,
-                            ModoDialogo::Guardar => tx.guardar,
-                        }
-                    };
-                    let puede = match dialogo.modo {
-                        ModoDialogo::Abrir => dialogo.seleccion.is_some(),
-                        ModoDialogo::Guardar => true,
-                    };
-                    if ui.add_enabled(puede, egui::Button::new(etiqueta)).clicked() {
-                        match dialogo.modo {
-                            ModoDialogo::Abrir => {
-                                if let Some(ruta) = dialogo.seleccion.clone() {
-                                    accion = Some(AccionDialogo::Abrir(ruta));
-                                }
-                            }
-                            ModoDialogo::Guardar => {
-                                let ruta = dialogo.dir.join(nombre_archivo_glb(&dialogo.nombre));
-                                if ruta.exists() && !dialogo.confirmar_sobrescritura {
-                                    dialogo.confirmar_sobrescritura = true;
-                                } else {
-                                    accion = Some(AccionDialogo::Guardar(ruta));
-                                }
-                            }
-                        }
-                    }
-                    if ui.button(tx.cancelar).clicked() {
-                        cancelado = true;
-                    }
-                });
-            });
-
-        if cancelado {
-            abierto = false;
+        let respuesta = dialogo.mostrar(ctx, &textos);
+        if !respuesta.abierto {
+            return;
         }
 
-        let mut cerrar = !abierto;
-        match accion {
+        match respuesta.accion {
             Some(AccionDialogo::Abrir(ruta)) => match importar_glb(&ruta) {
                 Ok(data) => {
                     let mut st = self.state.lock().unwrap();
@@ -2275,9 +1813,11 @@ impl UiApp {
                     drop(st);
                     self.reiniciar_historial();
                     self.proyectos = listar_proyectos();
-                    cerrar = true;
                 }
-                Err(e) => dialogo.error = e,
+                Err(e) => {
+                    dialogo.error = e;
+                    self.dialogo = Some(dialogo);
+                }
             },
             Some(AccionDialogo::Guardar(ruta)) => {
                 let mut st = self.state.lock().unwrap();
@@ -2290,16 +1830,17 @@ impl UiApp {
                         }
                         drop(st);
                         self.proyectos = listar_proyectos();
-                        cerrar = true;
                     }
-                    Err(e) => dialogo.error = e,
+                    Err(e) => {
+                        drop(st);
+                        dialogo.error = e;
+                        self.dialogo = Some(dialogo);
+                    }
                 }
             }
-            None => {}
-        }
-
-        if !cerrar {
-            self.dialogo = Some(dialogo);
+            None => {
+                self.dialogo = Some(dialogo);
+            }
         }
     }
 }
@@ -4657,35 +4198,6 @@ mod tests {
             poligono_vertice: None,
             plano_sel: None,
         }
-    }
-
-    #[test]
-    fn el_nombre_de_archivo_siempre_termina_en_glb() {
-        assert_eq!(nombre_archivo_glb("mi cubo"), "mi_cubo.glb");
-        assert_eq!(nombre_archivo_glb("Proyecto.glb"), "Proyecto.glb");
-        assert_eq!(nombre_archivo_glb("otro.GLB"), "otro.glb");
-        assert_eq!(nombre_archivo_glb("   "), "mi_proyecto.glb");
-        assert_eq!(nombre_archivo_glb("../fuera"), "___fuera.glb");
-    }
-
-    #[test]
-    fn el_dialogo_lista_carpetas_y_solo_glb() {
-        let dir = std::env::temp_dir().join("simplified3d_dialogo_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Zeta")).unwrap();
-        std::fs::write(dir.join("b.glb"), b"x").unwrap();
-        std::fs::write(dir.join("a.GLB"), b"x").unwrap();
-        std::fs::write(dir.join("nota.txt"), b"x").unwrap();
-        std::fs::write(dir.join(".oculto.glb"), b"x").unwrap();
-
-        let entradas = listar_para_dialogo(&dir).unwrap();
-        let nombres: Vec<&str> = entradas.iter().map(|e| e.nombre.as_str()).collect();
-        // Carpetas primero y, dentro de cada grupo, orden alfabético sin
-        // distinguir mayúsculas. Se ignora lo que no sea .glb o empiece por punto.
-        assert_eq!(nombres, vec!["Zeta", "a.GLB", "b.glb"]);
-        assert!(entradas[0].es_dir);
-        assert!(!entradas[1].es_dir);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

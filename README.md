@@ -1,8 +1,15 @@
 # Simplified 3D
 
-Modelador y pintor de assets 3D **lowpoly** en una sola ventana: la escena y el
-editor viven juntos, y los proyectos se guardan como un único archivo `.glb`
-que también se abre en Blender, Unity o Godot.
+Ecosistema de herramientas **lowpoly** para crear assets 3D sencillos. Los
+proyectos se guardan como un único archivo `.glb` que también se abre en
+Blender, Unity o Godot.
+
+Dos programas en el mismo repositorio:
+
+- **Simplified Modeler** (`simplified`): modela y pinta las formas.
+- **Simplified Animator** (`simplified-animator`): abre esos proyectos y,
+  por ahora, los muestra y exporta una copia. Los huesos y las animaciones
+  llegarán en los siguientes hitos.
 
 Hecho en Rust con `egui`/`eframe` y OpenGL (`glow`).
 
@@ -34,8 +41,17 @@ cd Simplified
 cargo run --release
 ```
 
-El ejecutable queda en `target/release/simplified` (o `simplified.exe` en
-Windows).
+El ejecutable del modelador queda en `target/release/simplified` (o
+`simplified.exe` en Windows).
+
+Para abrir el animador:
+
+```bash
+cargo run -p simplified-animator --release
+```
+
+El ejecutable queda en `target/release/simplified-animator` (o
+`simplified-animator.exe` en Windows).
 
 ## Plataformas
 
@@ -67,4 +83,4 @@ La documentación técnica y el detalle de la interfaz están en
 ## Licencia
 
 Consulta [`LICENSE`](LICENSE). La fuente Inter incluida usa la licencia SIL OFL
-(ver `apps/simplified-modeler/assets/Inter-LICENSE.txt`).
+(ver `crates/simplified-ui/assets/Inter-LICENSE.txt`).

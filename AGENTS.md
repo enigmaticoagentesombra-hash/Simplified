@@ -5,7 +5,7 @@ App en Rust para modelar y pintar assets 3D simples.
 ## Estructura del repositorio (workspace)
 Un solo repositorio con un **workspace de Cargo** y dos tipos de piezas:
 - **`apps/`**: programas que se ejecutan (tienen `main()`).
-- **`crates/`**: bibliotecas reutilizables (`simplified-core`, `simplified-geometry`, `simplified-io`, `simplified-materials`, `simplified-render`; `simplified-animation` llegará en la fase 6).
+- **`crates/`**: bibliotecas reutilizables (`simplified-core`, `simplified-geometry`, `simplified-io`, `simplified-materials`, `simplified-render`, `simplified-ui`; `simplified-animation` llegará en la fase 6).
 
 ```
 Simplified/
@@ -15,7 +15,10 @@ Simplified/
 ├── LICENSE
 ├── simplified_proyectos/           ← proyectos .glb (ignorada por git)
 ├── apps/
-│   └── simplified-modeler/         ← la app actual
+│   ├── simplified-modeler/         ← modelador y pintor (ejecutable `simplified`)
+│   │   ├── Cargo.toml
+│   │   └── src/main.rs
+│   └── simplified-animator/        ← animador (ejecutable `simplified-animator`)
 │       ├── Cargo.toml
 │       └── src/main.rs
 └── crates/
@@ -23,12 +26,13 @@ Simplified/
     ├── simplified-geometry/        ← mallas por procedimiento (sin dependencias)
     ├── simplified-io/              ← leer/escribir proyectos .glb
     ├── simplified-materials/       ← shaders GLSL del visor (sin ventana)
-    └── simplified-render/          ← texturas, mallas, grupos y cielo del visor
+    ├── simplified-render/          ← texturas, mallas, grupos y cielo del visor
+    └── simplified-ui/              ← tema, botones, diálogo de archivos y rutas
 ```
 
 Reglas del workspace:
 - `cargo build`, `cargo test`, `cargo clippy` y `cargo run` se ejecutan **desde la raíz** y afectan a todos los miembros; hay un solo `target/`.
-- El paquete es `simplified-modeler` pero el ejecutable sigue siendo `simplified` (`[[bin]] name = "simplified"`), así que la ruta no cambia: `target/debug/simplified`.
+- El paquete es `simplified-modeler` pero el ejecutable sigue siendo `simplified` (`[[bin]] name = "simplified"`), así que la ruta no cambia: `target/debug/simplified`. El animador se lanza con `cargo run -p simplified-animator`.
 - `default-members = ["apps/simplified-modeler"]` para que `cargo run` arranque el modelador sin elegir paquete.
 - Lo que es ventana, botón o "dónde guardo" se queda en la app; lo que es dato, cálculo o formato irá a un crate.
 
@@ -165,12 +169,12 @@ Tiene 3 subpestañas (selectable_labels con `self.subtab`: 0 Formas, 1 Agrupacio
 - Test `roundtrip_glb` (en `simplified-io`) verifica exportar→importar y validez del header; `mallas_validas` (en `simplified-core`) verifica índices, normales unitarias y sin triángulos degenerados; `exportar_grupos_como_jerarquia` (en `simplified-io`) comprueba que los grupos salen como nodos con `children`; `proyecto_se_abre_todo_visible` (en la app) que un proyecto se abre sin formas ocultas; `redimensionar_escala_proporcional` (en `simplified-core`) que 8↔16↔32 escala la textura sin deformarla
 
 ## Dependencias
-egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13"`, `nalgebra` (matrices del visor), `image = "0.24"`, serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (solo simplified-core), `simplified-render` (glow + bytemuck + nalgebra + core + geometry + materials). **kiss3d ya no se usa en ningún crate**
+egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13"`, `nalgebra` (matrices del visor), `image = "0.24"`, serde, serde_json; crates internos por ruta: `simplified-core` (datos + serde), `simplified-geometry` (sin dependencias externas), `simplified-io` (image + serde_json), `simplified-materials` (solo simplified-core), `simplified-render` (glow + bytemuck + nalgebra + core + geometry + materials), `simplified-ui` (egui + io). **kiss3d ya no se usa en ningún crate**
 
 ## Correcciones recientes (dic 2026)
 - **Icono**: eliminado. `main()` apuntaba a `Icono/Simplified3D.png` (inexistente) y además tenía `run_native(...)` sin `;` y `hilo_3d.ok()` (método inexistente): el proyecto no compilaba.
 - **Nombre**: paquete `modelador3d` → `simplified`, luego `simplified-modeler`; el binario sigue siendo `target/debug/simplified`.
-- **Proyectos**: `proyectos_dir()` = `env!("CARGO_MANIFEST_DIR")/../../simplified_proyectos` (desde `apps/simplified-modeler` sube a la raíz del repo); ya no se usa el Escritorio. La carpeta `simplified_proyectos/` está en `.gitignore`.
+- **Proyectos**: `simplified_ui::carpeta_proyectos()` = raíz del repo + `simplified_proyectos` (la ruta se normaliza con `canonicalize` para que el diálogo de archivos suba de carpeta sin quedarse atrapado en los `..`); ya no se usa el Escritorio. La carpeta `simplified_proyectos/` está en `.gitignore`.
 - **Ocultar**: `oculta` no se persiste; `hacer_visible_todo()` se llama al guardar (manual y autosave) y en `aplicar_proyecto`.
 - **Lienzo**: el pintado exige botón izquierdo (`pointer.primary_down()`); el clic derecho solo usa el gotero (antes pintaba y luego copiaba el color recién pintado).
 - **Resolución**: `redimensionar_pixeles` escala proporcionalmente (vecino más cercano) en vez de recortar/estirar la esquina; al cambiar resolución el hilo 3D recrea las texturas de **todas** las formas (antes solo la activa, dejando el resto con textura de tamaño viejo).
@@ -359,6 +363,16 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Fase 4 (idea futura)**: *billboard* (que el plano mire siempre a la cámara), animación de capas y separación adaptativa según la distancia de la cámara.
 - **Decisión**: los planos quedan fijos mirando al frente; el modo *billboard* (mirar siempre a la cámara) queda para más adelante.
 - **Verificación**: 88 tests (16 core + 16 geometry + 19 io + 2 materials + 27 app + 8 render), clippy y fmt en verde.
+
+## Animador (hitos 0 y 1 completados)
+- **Qué es**: segundo programa del ecosistema. Abre los mismos `.glb` del modelador, los muestra con el visor compartido y exporta una copia. Todavía no tiene huesos ni animación: es el «esqueleto que camina» sobre el que se irán añadiendo las funciones.
+- **`crates/simplified-ui`**: interfaz compartida. Contiene la paleta (`FONDO`…`AVISO`), `configurar_estilo` (fuente Inter incluida en `crates/simplified-ui/assets/`), `encabezado`, `subencabezado`, `boton_primario`, `boton_pestana`, `DialogoArchivo`/`ModoDialogo`/`AccionDialogo`, `nombre_archivo_glb`, `raiz_workspace`, `carpeta_proyectos` y `listar_proyectos`. No conoce el estado de ninguna app: el diálogo solo devuelve la ruta elegida (`RespuestaDialogo`) y cada app decide qué hacer con ella. Depende de `egui` y `simplified-io`.
+- **Modelador adaptado**: `apps/simplified-modeler` usa `simplified-ui` para el tema, los botones, el diálogo y las rutas; el comportamiento y la apariencia no cambian. Los tests del diálogo se mudaron al crate compartido.
+- **`apps/simplified-animator`**: paquete `simplified-animator`, binario del mismo nombre. Una ventana con visor 3D a pantalla completa, cámara orbital (girar, desplazar, rueda, doble clic) y un editor flotante con la sección **Proyecto**: nombre, número de formas y grupos, resolución de textura, ruta, mensaje, **Abrir…** y **Exportar copia…**.
+- **Exportar copia**: abre el diálogo en la carpeta del proyecto actual con el nombre `<proyecto>_copia`; escribe una copia y no toca el archivo original. El proyecto se mantiene en memoria tal como se abrió.
+- **Rutas**: las dos apps comparten `simplified_proyectos/`. `raiz_workspace()` normaliza la ruta con `canonicalize`, así el botón «..» del diálogo funciona bien desde el primer nivel.
+- **Ejecución**: `cargo run` sigue abriendo el modelador; `cargo run -p simplified-animator` abre el animador. La CI compila y prueba las dos apps con `--workspace` sin pasos extra.
+- **Verificación**: se abrió un `.glb`, se exportó una copia a una carpeta temporal, se reabrió la copia y se comprobó que formas, píxeles y resolución coinciden. En un proyecto antiguo la copia sale migrada a la versión actual, como ya hacía el modelador.
 
 ## Ideas en espera (no implementar todavía)
 - **Planos 2D: billboard y animación**: las tres fases de planos con capas ya están hechas; el modo *billboard* (mirar siempre a la cámara) y el arte animado quedan para más adelante.
