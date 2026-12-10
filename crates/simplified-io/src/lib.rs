@@ -10,8 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 use simplified_core::{
-    ElementoPapelera, FormaData, FormaTipo, GrupoData, MaterialTipo, ahora_unix, limpiar_papelera,
-    mallas_forma,
+    AnimacionData, ElementoPapelera, FormaData, FormaTipo, GrupoData, MaterialTipo, RigData,
+    ahora_unix, limpiar_papelera, mallas_forma,
 };
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 6;
+pub const VERSION_PROYECTO: u32 = 7;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -34,6 +34,16 @@ pub struct ProjectData {
     /// automáticamente a las 48 horas.
     #[serde(default)]
     pub papelera: Vec<ElementoPapelera>,
+    /// Último id repartido + 1. Se guarda para que las formas y grupos nuevos
+    /// no reutilicen el id de algo que sigue en la papelera.
+    #[serde(default = "siguiente_id_por_defecto")]
+    pub siguiente_id: u64,
+    /// Esqueleto del proyecto. Vacío hasta el hito H3.
+    #[serde(default)]
+    pub rig: RigData,
+    /// Animaciones guardadas en el proyecto. Vacías hasta el hito H4.
+    #[serde(default)]
+    pub animaciones: Vec<AnimacionData>,
     /// Versión del esquema con la que se guardó el proyecto. Los archivos
     /// antiguos no la tienen, así que se leen como versión 0.
     #[serde(default)]
@@ -43,6 +53,100 @@ pub struct ProjectData {
     /// forma parte del archivo.
     #[serde(skip)]
     pub migrado_desde: Option<u32>,
+}
+
+fn siguiente_id_por_defecto() -> u64 {
+    1
+}
+
+impl ProjectData {
+    /// Deja únicos y distintos de cero los ids de formas y grupos.
+    ///
+    /// Los proyectos anteriores a la versión 7 no guardaban ids. Se conservan
+    /// los que ya sean válidos y se numeran los que falten o estén repetidos,
+    /// incluidos los elementos de la papelera (pueden volver a la escena).
+    /// Devuelve `true` si hubo que cambiar algo.
+    pub fn normalizar_ids(&mut self) -> bool {
+        let mut maximo = self
+            .formas
+            .iter()
+            .map(|f| f.id)
+            .chain(self.grupos.iter().map(|g| g.id))
+            .max()
+            .unwrap_or(0);
+        for elemento in &self.papelera {
+            maximo = maximo.max(id_maximo_elemento(elemento));
+        }
+
+        let mut siguiente = self.siguiente_id.max(maximo.saturating_add(1)).max(1);
+        let mut usados = std::collections::HashSet::new();
+        let mut cambiado = false;
+
+        for forma in &mut self.formas {
+            cambiado |= normalizar_id(&mut forma.id, &mut siguiente, &mut usados);
+        }
+        for grupo in &mut self.grupos {
+            cambiado |= normalizar_id(&mut grupo.id, &mut siguiente, &mut usados);
+        }
+        for elemento in &mut self.papelera {
+            cambiado |= normalizar_id_elemento(elemento, &mut siguiente, &mut usados);
+        }
+
+        if self.siguiente_id != siguiente {
+            self.siguiente_id = siguiente;
+            cambiado = true;
+        }
+        cambiado
+    }
+}
+
+/// Asigna un id nuevo si el actual es 0 o ya estaba usado.
+fn normalizar_id(
+    id: &mut u64,
+    siguiente: &mut u64,
+    usados: &mut std::collections::HashSet<u64>,
+) -> bool {
+    if *id != 0 && usados.insert(*id) {
+        return false;
+    }
+    *id = *siguiente;
+    usados.insert(*siguiente);
+    *siguiente += 1;
+    true
+}
+
+fn id_maximo_elemento(elemento: &ElementoPapelera) -> u64 {
+    match elemento {
+        ElementoPapelera::Forma(p) => p.forma.id,
+        ElementoPapelera::Capa(p) => p.forma.id,
+        ElementoPapelera::Grupo(p) => p.grupo.id,
+        ElementoPapelera::Plano(p) => {
+            let mut maximo = p.grupo.id;
+            for capa in &p.capas {
+                maximo = maximo.max(capa.id);
+            }
+            maximo
+        }
+    }
+}
+
+fn normalizar_id_elemento(
+    elemento: &mut ElementoPapelera,
+    siguiente: &mut u64,
+    usados: &mut std::collections::HashSet<u64>,
+) -> bool {
+    match elemento {
+        ElementoPapelera::Forma(p) => normalizar_id(&mut p.forma.id, siguiente, usados),
+        ElementoPapelera::Capa(p) => normalizar_id(&mut p.forma.id, siguiente, usados),
+        ElementoPapelera::Grupo(p) => normalizar_id(&mut p.grupo.id, siguiente, usados),
+        ElementoPapelera::Plano(p) => {
+            let mut cambiado = normalizar_id(&mut p.grupo.id, siguiente, usados);
+            for capa in &mut p.capas {
+                cambiado |= normalizar_id(&mut capa.id, siguiente, usados);
+            }
+            cambiado
+        }
+    }
 }
 
 /// Preferencias de la aplicación (no del proyecto). Se guardan en un
@@ -629,6 +733,9 @@ pub fn importar_glb(path: &Path) -> Result<ProjectData, String> {
         serde_json::from_value(extras).map_err(|e| format!("Error al leer el proyecto: {}", e))?;
     data.version_proyecto = VERSION_PROYECTO;
     data.migrado_desde = migrado;
+    // Los archivos antiguos no tenían ids; si alguno viene a cero o repetido
+    // (por una edición manual), se corrige aquí antes de tocar la escena.
+    data.normalizar_ids();
     // Lo que ya cumplió 48 horas en la papelera se descarta al abrir.
     limpiar_papelera(&mut data.papelera, ahora_unix());
     Ok(data)
@@ -699,6 +806,12 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
             }
         }
     }
+    // v7 añadió ids estables, el contador `siguiente_id`, el rig y las
+    // animaciones. Los ids que falten (o estén repetidos) los asigna
+    // `normalizar_ids` después de leer el proyecto.
+    obj.entry("siguiente_id").or_insert(serde_json::json!(1));
+    obj.entry("rig").or_insert(serde_json::json!({}));
+    obj.entry("animaciones").or_insert(serde_json::json!([]));
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -786,14 +899,19 @@ mod tests {
     use simplified_core::{FormaData, contorno_cuadrado_por_defecto};
 
     fn proyecto_de_prueba() -> ProjectData {
+        let mut cubo = FormaData::new(FormaTipo::Cubo, 8, "Cubo".into());
+        cubo.id = 1;
         ProjectData {
-            formas: vec![FormaData::new(FormaTipo::Cubo, 8, "Cubo".into())],
+            formas: vec![cubo],
             forma_activa: 0,
             tex_size: 8,
             paleta: [[0, 0, 0, 255]; 8],
             fill_color: [128, 128, 128, 255],
             grupos: Vec::new(),
             papelera: Vec::new(),
+            siguiente_id: 2,
+            rig: RigData::default(),
+            animaciones: Vec::new(),
             version_proyecto: VERSION_PROYECTO,
             migrado_desde: None,
         }
@@ -1033,6 +1151,7 @@ mod tests {
     fn migra_grupos_v5_sin_es_plano() {
         let mut proyecto = proyecto_de_prueba();
         proyecto.grupos.push(GrupoData {
+            id: 2,
             nombre: "G".into(),
             ..GrupoData::default()
         });
@@ -1053,6 +1172,109 @@ mod tests {
         assert_eq!(data.version_proyecto, VERSION_PROYECTO);
         assert_eq!(data.migrado_desde, Some(5));
         assert!(!data.grupos[0].es_plano);
+    }
+
+    #[test]
+    fn v7_reparte_ids_unicos_a_formas_y_grupos_antiguos() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto
+            .formas
+            .push(FormaData::new(FormaTipo::Esfera, 8, "B".into()));
+        proyecto.grupos.push(GrupoData {
+            nombre: "G".into(),
+            ..GrupoData::default()
+        });
+
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(6);
+        // Un proyecto v6 no guardaba ids ni el contador de ids.
+        for forma in extras["formas"].as_array_mut().unwrap() {
+            forma.as_object_mut().unwrap().remove("id");
+        }
+        extras["grupos"][0].as_object_mut().unwrap().remove("id");
+        for campo in ["siguiente_id", "rig", "animaciones"] {
+            extras.as_object_mut().unwrap().remove(campo);
+        }
+
+        let path = ruta("v6_sin_ids.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v6 debe migrar");
+        assert_eq!(data.migrado_desde, Some(6));
+        let ids: Vec<u64> = data
+            .formas
+            .iter()
+            .map(|f| f.id)
+            .chain(data.grupos.iter().map(|g| g.id))
+            .collect();
+        assert!(
+            ids.iter().all(|&id| id != 0),
+            "no puede quedar ningún id a 0"
+        );
+        let unicos: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unicos.len(), ids.len(), "los ids deben ser únicos");
+        assert_eq!(
+            data.siguiente_id,
+            ids.iter().copied().max().unwrap() + 1,
+            "el contador debe quedar por encima del id más alto"
+        );
+        assert_eq!(data.rig, RigData::default());
+        assert!(data.animaciones.is_empty());
+    }
+
+    #[test]
+    fn normalizar_ids_corrige_ceros_y_repetidos() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.formas[0].id = 0;
+        let mut segunda = FormaData::new(FormaTipo::Esfera, 8, "B".into());
+        segunda.id = 0;
+        proyecto.formas.push(segunda);
+        proyecto.grupos.push(GrupoData::default());
+        proyecto.siguiente_id = 1;
+
+        assert!(proyecto.normalizar_ids());
+        let ids: Vec<u64> = proyecto
+            .formas
+            .iter()
+            .map(|f| f.id)
+            .chain(proyecto.grupos.iter().map(|g| g.id))
+            .collect();
+        assert!(ids.iter().all(|&id| id != 0));
+        let unicos: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unicos.len(), ids.len());
+        assert_eq!(
+            proyecto.siguiente_id,
+            ids.iter().copied().max().unwrap() + 1
+        );
+
+        // Una segunda pasada no cambia nada.
+        assert!(!proyecto.normalizar_ids());
+    }
+
+    #[test]
+    fn roundtrip_conserva_ids_y_contador() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.formas[0].id = 10;
+        proyecto.siguiente_id = 20;
+        proyecto.grupos.push(GrupoData {
+            id: 11,
+            nombre: "G".into(),
+            ..GrupoData::default()
+        });
+
+        let path = ruta("ids.glb");
+        exportar_glb(&proyecto, &path).unwrap();
+        let data = importar_glb(&path).unwrap();
+
+        assert_eq!(data.formas[0].id, 10);
+        assert_eq!(data.grupos[0].id, 11);
+        assert_eq!(data.siguiente_id, 20);
+        assert_eq!(data.rig, RigData::default());
+        assert!(data.animaciones.is_empty());
+        assert_eq!(json_de_glb(&path)["extras"]["rig"], serde_json::json!({}));
     }
 
     #[test]
@@ -1087,6 +1309,7 @@ mod tests {
             .formas
             .push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
         proyecto.grupos.push(GrupoData {
+            id: 2,
             nombre: "G".into(),
             posicion: [1.0, 2.0, 3.0],
             rotacion: [0.0, 0.0, 0.0],
@@ -1124,6 +1347,7 @@ mod tests {
             .formas
             .push(FormaData::new(FormaTipo::Cubo, 8, "B".into()));
         proyecto.grupos.push(GrupoData {
+            id: 2,
             nombre: "G".into(),
             posicion: [1.0, 2.0, 3.0],
             rotacion: [0.0, 0.0, 0.0],
@@ -1198,8 +1422,12 @@ mod tests {
         obj.remove("version_proyecto");
         obj.remove("grupos");
         obj.remove("papelera");
+        obj.remove("siguiente_id");
+        obj.remove("rig");
+        obj.remove("animaciones");
         let forma = extras["formas"][0].as_object_mut().unwrap();
         for campo in [
+            "id",
             "segmentos",
             "material",
             "transparencia",
@@ -1251,6 +1479,11 @@ mod tests {
         assert_eq!(data.formas[0].grupo, None);
         assert!(data.grupos.is_empty());
         assert!(data.papelera.is_empty());
+        // v7: la forma recibe un id estable y el contador queda listo.
+        assert_eq!(data.formas[0].id, 1);
+        assert_eq!(data.siguiente_id, 2);
+        assert_eq!(data.rig, RigData::default());
+        assert!(data.animaciones.is_empty());
     }
 
     #[test]

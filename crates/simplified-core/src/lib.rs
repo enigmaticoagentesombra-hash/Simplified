@@ -57,8 +57,35 @@ pub fn contorno_cuadrado_por_defecto() -> Vec<[f32; 2]> {
     vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]
 }
 
+/// Identificador estable de una forma o un grupo dentro de un proyecto.
+///
+/// Se asigna una sola vez y no cambia aunque el usuario reordene, renombre o
+/// agrupe los elementos. El rig y las animaciones usarán estos ids para
+/// apuntar a sus piezas, en vez de depender de la posición en las listas.
+pub type IdElemento = u64;
+
+/// Esqueleto del proyecto.
+///
+/// En la versión 7 todavía no contiene huesos: el auto-rig y su edición
+/// llegan en el hito H3. Existe ya para que abrir un proyecto en el
+/// modelador y volver a guardarlo no borre el rig que escriba el animador.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RigData {}
+
+/// Animación guardada en el proyecto.
+///
+/// En la versión 7 la lista está vacía; la línea de tiempo y las animaciones
+/// prefabricadas llegan en el hito H4. Igual que `RigData`, se guarda ya para
+/// que el modelador no descarte lo que añada el animador.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnimacionData {}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct GrupoData {
+    /// Identificador estable dentro del proyecto. `0` significa «sin asignar»;
+    /// la app lo asigna al crear el grupo o al migrar un archivo antiguo.
+    #[serde(default)]
+    pub id: IdElemento,
     pub nombre: String,
     pub posicion: [f32; 3],
     pub rotacion: [f32; 3],
@@ -82,6 +109,7 @@ pub struct GrupoData {
 impl Default for GrupoData {
     fn default() -> Self {
         Self {
+            id: 0,
             nombre: "Grupo".into(),
             posicion: [0.0, 0.0, 0.0],
             rotacion: [0.0, 0.0, 0.0],
@@ -252,6 +280,10 @@ pub fn mallas_forma(forma: &FormaData) -> Option<Vec<MallaDatos>> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FormaData {
+    /// Identificador estable dentro del proyecto. `0` significa «sin asignar»;
+    /// la app lo asigna al crear la forma o al migrar un archivo antiguo.
+    #[serde(default)]
+    pub id: IdElemento,
     pub nombre: String,
     pub tipo: FormaTipo,
     pub posicion: [f32; 3],
@@ -307,6 +339,7 @@ impl FormaData {
         let count = face_count(tipo);
         let pixeles = crear_pixeles(&[128, 128, 128, 255], tex_size, count);
         Self {
+            id: 0,
             nombre,
             tipo,
             posicion: [0.0, 0.0, 0.0],

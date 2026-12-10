@@ -21,9 +21,9 @@
 //! porque el callback de dibujo de egui lo necesita.
 
 use simplified_core::{
-    CapaPapelera, ElementoPapelera, ErrorContorno, FormaData, FormaPapelera, FormaTipo, GrupoData,
-    GrupoPapelera, MaterialTipo, PlanoPapelera, ahora_unix, contorno_valido, limpiar_papelera,
-    normalizar_contorno, redimensionar_pixeles,
+    AnimacionData, CapaPapelera, ElementoPapelera, ErrorContorno, FormaData, FormaPapelera,
+    FormaTipo, GrupoData, GrupoPapelera, MaterialTipo, PlanoPapelera, RigData, ahora_unix,
+    contorno_valido, limpiar_papelera, normalizar_contorno, redimensionar_pixeles,
 };
 use simplified_io::{
     Ajustes, ProjectData, VERSION_PROYECTO, cargar_ajustes, copia_de_seguridad, exportar_glb,
@@ -55,6 +55,14 @@ struct SharedState {
     grupos: Vec<GrupoData>,
     /// Formas y grupos borrados que aún se pueden recuperar durante 48 h.
     papelera: Vec<ElementoPapelera>,
+    /// Último id repartido + 1. Lo usan las formas y grupos nuevos; nunca se
+    /// reutiliza un id que siga en la papelera.
+    siguiente_id: u64,
+    /// Esqueleto del proyecto. El modelador todavía no lo edita, pero debe
+    /// conservarlo al abrir y guardar para no borrar el trabajo del animador.
+    rig: RigData,
+    /// Animaciones del proyecto. Mismo caso que `rig`.
+    animaciones: Vec<AnimacionData>,
     /// El proyecto se abrió de una versión antigua y todavía no se ha
     /// sobrescrito con el formato nuevo. La primera vez que se guarde se
     /// creará una copia `.glb.bak` del original.
@@ -63,7 +71,8 @@ struct SharedState {
 
 impl SharedState {
     fn new(tex_size: usize, paleta: [[u8; 4]; 8]) -> Self {
-        let forma = FormaData::new(FormaTipo::Cubo, tex_size, "Forma 1".into());
+        let mut forma = FormaData::new(FormaTipo::Cubo, tex_size, "Forma 1".into());
+        forma.id = 1;
         Self {
             formas: vec![forma],
             forma_activa: 0,
@@ -80,6 +89,9 @@ impl SharedState {
             shape_dirty: true,
             grupos: Vec::new(),
             papelera: Vec::new(),
+            siguiente_id: 2,
+            rig: RigData::default(),
+            animaciones: Vec::new(),
             migrado_sin_convertir: false,
         }
     }
@@ -94,9 +106,19 @@ impl SharedState {
             fill_color: self.fill_color,
             grupos: self.grupos.clone(),
             papelera: self.papelera.clone(),
+            siguiente_id: self.siguiente_id,
+            rig: self.rig.clone(),
+            animaciones: self.animaciones.clone(),
             version_proyecto: VERSION_PROYECTO,
             migrado_desde: None,
         }
+    }
+
+    /// Reparte el siguiente id estable del proyecto.
+    fn nuevo_id(&mut self) -> u64 {
+        let id = self.siguiente_id.max(1);
+        self.siguiente_id = id + 1;
+        id
     }
 
     fn forma(&self) -> &FormaData {
@@ -135,6 +157,7 @@ impl SharedState {
         self.fill_color.hash(&mut h);
         self.formas.len().hash(&mut h);
         for f in &self.formas {
+            f.id.hash(&mut h);
             f.nombre.hash(&mut h);
             (f.tipo as u8).hash(&mut h);
             f32s(&f.posicion, &mut h);
@@ -181,6 +204,7 @@ impl SharedState {
         }
         self.grupos.len().hash(&mut h);
         for g in &self.grupos {
+            g.id.hash(&mut h);
             g.nombre.hash(&mut h);
             f32s(&g.posicion, &mut h);
             f32s(&g.rotacion, &mut h);
@@ -201,6 +225,7 @@ impl SharedState {
     fn crear_grupo(&mut self) -> usize {
         let n = self.grupos.len() + 1;
         let mut g = GrupoData::new();
+        g.id = self.nuevo_id();
         g.nombre = format!("Grupo {}", n);
         self.grupos.push(g);
         self.grupos.len() - 1
@@ -243,6 +268,7 @@ impl SharedState {
     fn crear_plano(&mut self) -> usize {
         let n = self.grupos.iter().filter(|g| g.es_plano).count() + 1;
         let mut grupo = GrupoData::new();
+        grupo.id = self.nuevo_id();
         grupo.nombre = format!("Plano {}", n);
         grupo.es_plano = true;
         self.grupos.push(grupo);
@@ -567,8 +593,11 @@ fn guardar_proyecto(state: &mut SharedState, path: &Path) -> Result<String, Stri
     exportar_glb(&proyecto_para_guardar(state), path)
 }
 
-fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, path: PathBuf) {
+fn aplicar_proyecto(state: &mut SharedState, mut data: ProjectData, nombre: String, path: PathBuf) {
     let migrado = data.migrado_desde.is_some();
+    // Por si el proyecto llegó sin ids (tests, archivos retocados a mano):
+    // aquí se garantiza que todas las formas y grupos tengan uno único.
+    data.normalizar_ids();
     state.formas = data.formas;
     state.forma_activa = data.forma_activa.min(state.formas.len().saturating_sub(1));
     state.tex_size = data.tex_size;
@@ -576,6 +605,9 @@ fn aplicar_proyecto(state: &mut SharedState, data: ProjectData, nombre: String, 
     state.fill_color = data.fill_color;
     state.grupos = data.grupos;
     state.papelera = data.papelera;
+    state.siguiente_id = data.siguiente_id;
+    state.rig = data.rig;
+    state.animaciones = data.animaciones;
     state.limpiar_papelera();
     state.project_name = nombre;
     state.project_path = Some(path);
@@ -1620,6 +1652,14 @@ impl UiApp {
             st.paleta = foto.paleta;
             st.fill_color = foto.fill_color;
             st.grupos = foto.grupos;
+            // La papelera, el contador de ids y los datos del animador también
+            // forman parte del documento: si no se restauran, deshacer un
+            // borrado podría dejar la misma forma viva y en la papelera a la
+            // vez, con el mismo id.
+            st.papelera = foto.papelera;
+            st.siguiente_id = foto.siguiente_id;
+            st.rig = foto.rig;
+            st.animaciones = foto.animaciones;
             st.shape_dirty = true;
             st.res_dirty = true;
             st.dirty = true;
@@ -2563,6 +2603,7 @@ impl UiApp {
                                 let n = state.formas.len() + 1;
                                 let mut f =
                                     FormaData::new(tipo, state.tex_size, format!("Forma {}", n));
+                                f.id = state.nuevo_id();
                                 f.posicion[0] = state.formas.len() as f32 * 1.5;
                                 state.formas.push(f);
                                 state.forma_activa = state.formas.len() - 1;
@@ -3212,6 +3253,7 @@ impl UiApp {
             let local_centro = plano_a_local(&grupo, centro);
             let mut forma =
                 FormaData::nuevo_poligono(relativos, 0.0, state.tex_size, borrador.nombre);
+            forma.id = state.nuevo_id();
             forma.grupo = Some(g);
             forma.posicion = [local_centro[0], local_centro[1], state.siguiente_z_capa(g)];
             // Cada capa nace rellena con el color elegido en el lienzo.
@@ -3234,6 +3276,7 @@ impl UiApp {
             state.tex_size,
             borrador.nombre,
         );
+        forma.id = state.nuevo_id();
         forma.posicion = [centro[0], centro[1], 0.0];
         state.formas.push(forma);
         state.forma_activa = state.formas.len() - 1;
@@ -3298,6 +3341,7 @@ impl UiApp {
     fn duplicar_capa(&mut self, state: &mut SharedState, i: usize) -> Option<usize> {
         let g = state.plano_de_forma(i)?;
         let mut copia = state.formas.get(i)?.clone();
+        copia.id = state.nuevo_id();
         copia.nombre = self.siguiente_nombre_capa(state, g);
         // La copia nace visible: si el original estaba oculto, el usuario
         // necesita ver que la duplicación ha funcionado.
@@ -4685,6 +4729,7 @@ mod tests {
             8,
             nombre.to_string(),
         );
+        capa.id = state.nuevo_id();
         capa.grupo = Some(g);
         capa.posicion = [0.0, 0.0, state.siguiente_z_capa(g)];
         state.formas.push(capa);
@@ -4774,6 +4819,10 @@ mod tests {
         let copia = app.duplicar_capa(&mut state, original).unwrap();
 
         assert_ne!(copia, original);
+        assert_ne!(
+            state.formas[copia].id, state.formas[original].id,
+            "la copia debe recibir un id nuevo"
+        );
         assert_eq!(state.formas[copia].grupo, Some(g));
         assert_eq!(state.formas[copia].pixeles, state.formas[original].pixeles);
         assert_eq!(state.formas[copia].nombre, "Capa 2");
@@ -4783,6 +4832,74 @@ mod tests {
         );
         assert!(state.formas[copia].posicion[2] > state.formas[original].posicion[2]);
         assert_eq!(state.forma_activa, copia);
+    }
+
+    #[test]
+    fn crear_grupos_y_planos_reparte_ids_unicos() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let grupo = state.crear_grupo();
+        let plano = state.crear_plano();
+
+        let ids = [
+            state.formas[0].id,
+            state.grupos[grupo].id,
+            state.grupos[plano].id,
+        ];
+        assert!(ids.iter().all(|&id| id != 0));
+        let unicos: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unicos.len(), ids.len());
+        assert_eq!(state.siguiente_id, ids.iter().copied().max().unwrap() + 1);
+    }
+
+    #[test]
+    fn abrir_conserva_rig_animaciones_y_contador() {
+        let mut state = SharedState::new(8, [[0, 0, 0, 255]; 8]);
+        let mut data = state.a_proyecto();
+        data.formas[0].id = 7;
+        data.siguiente_id = 42;
+
+        aplicar_proyecto(
+            &mut state,
+            data,
+            "proyecto".into(),
+            PathBuf::from("proyecto.glb"),
+        );
+
+        assert_eq!(state.formas[0].id, 7);
+        assert_eq!(state.siguiente_id, 42);
+        assert_eq!(state.rig, RigData::default());
+        assert!(state.animaciones.is_empty());
+        // El siguiente id no repite el 7 y continúa desde el contador.
+        assert_eq!(state.nuevo_id(), 42);
+        assert_eq!(state.siguiente_id, 43);
+    }
+
+    #[test]
+    fn deshacer_un_borrado_devuelve_la_forma_y_vacia_la_papelera() {
+        let mut app = app_de_prueba();
+        let id = {
+            let st = app.state.lock().unwrap();
+            app.historial.push(st.a_proyecto());
+            app.historial_pos = 0;
+            st.formas[0].id
+        };
+
+        {
+            let mut st = app.state.lock().unwrap();
+            st.mover_forma_a_papelera(0);
+            app.historial.push(st.a_proyecto());
+            app.historial_pos = 1;
+        }
+
+        app.deshacer();
+
+        let st = app.state.lock().unwrap();
+        assert_eq!(st.formas.len(), 1);
+        assert_eq!(st.formas[0].id, id);
+        assert!(
+            st.papelera.is_empty(),
+            "la forma no puede estar viva y en la papelera a la vez"
+        );
     }
 
     #[test]

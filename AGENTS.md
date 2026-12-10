@@ -86,7 +86,7 @@ Tiene 3 subpestañas (selectable_labels con `self.subtab`: 0 Formas, 1 Agrupacio
 - Botones Bloquear/Ocultar por forma (`FormaData.bloqueada/oculta`). Bloqueada: la edición (nombre/posición/rotación/parámetros/material/transparencia), el pintado y Limpiar/Llenar todo se deshabilitan; se muestra aviso. Ocultas: se sacan del render (`set_visible(!oculta)` por frame sobre el nodo de la forma; sin rebuild, los índices de `shape_groups` no cambian)
 
 ### Subpestaña Agrupaciones
-- `GrupoData { nombre, posicion, rotacion(grados→rad), escala, exportar_como_grupo }`; `FormaData.grupo: Option<usize>` (índice en `SharedState.grupos`) y `SharedState.grupos: Vec<GrupoData>`
+- `GrupoData { id, nombre, posicion, rotacion(grados→rad), escala, exportar_como_grupo }`; `FormaData.grupo: Option<usize>` (índice en `SharedState.grupos`) y `SharedState.grupos: Vec<GrupoData>`. Los `id` son estables y los usará el rig; no sustituyen a los índices de `grupo`, que siguen siendo la referencia rápida dentro de la app.
 - Cada grupo tiene su casilla **"Exportar como agrupación"** justo debajo del campo de nombre. Encendida (por defecto): el GLB guarda el grupo como nodo padre con sus formas dentro. Apagada: cada forma se exporta como objeto suelto en la raíz del GLB, con la transformación del grupo ya aplicada (posición/rotación/escala horneadas) para que no se mueva de sitio
 - Crear grupo (`crear_grupo`), borrar grupo (`borrar_grupo` reindexa y desagrupa miembros), renombrar
 - Añadir/quitar formas a/de un grupo (`asignar_grupo(forma_idx, Option<usize>)`)
@@ -149,7 +149,7 @@ Tiene 3 subpestañas (selectable_labels con `self.subtab`: 0 Formas, 1 Agrupacio
 
 ## Arquitectura
 - `FormaTipo` enum (en `simplified-core`): Cubo, Cuboide, PirCuadrada, Esfera, Cilindro, Cono, Capsula, Plano, Poligono
-- `FormaData` struct (en `simplified-core`): nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`, `poligono_puntos`/`poligono_profundidad`/`poligono_escala`), vértices/derivados, pixeles por cara, cara_sel, `material`. `num_caras()`/`refrescar_poligono()` mantienen las N+2 caras del polígono sincronizadas con su contorno (1 si `poligono_plano()`: grosor 0)
+- `FormaData` struct (en `simplified-core`): id estable, nombre, tipo, posición [x,y,z], parámetros por tipo (`segmentos` compartido por esfera/cilindro/cono/cápsula, `esfera_radio`, `cilindro_radio/alto`, `cono_radio/alto`, `capsula_ancho/alto`, `plano_ancho/alto`, `poligono_puntos`/`poligono_profundidad`/`poligono_escala`), vértices/derivados, pixeles por cara, cara_sel, `material`. `num_caras()`/`refrescar_poligono()` mantienen las N+2 caras del polígono sincronizadas con su contorno (1 si `poligono_plano()`: grosor 0)
 - `SharedState` con `formas: Vec<FormaData>`, `forma_activa: usize`, `shape_dirty: bool`, `grupos: Vec<GrupoData>`
 - Grupos: `FormaData.grupo: Option<usize>`; el visor calcula `modelo = grupo * forma` para cada forma, así que los grupos no necesitan nodos propios
 - **Un solo hilo** (el de eframe). El estado va en `Arc<Mutex<SharedState>>` porque el callback de pintado de `egui_glow` necesita `Send + Sync`; el renderer va en `Arc<Mutex<Renderer>>` por el mismo motivo
@@ -260,7 +260,7 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - Limitación conocida: las fotos completas ocupan memoria (cada una incluye todos los píxeles); con proyectos muy grandes y 50 pasos puede notarse. Si hiciera falta, se puede bajar el límite o pasar a diferencias por acción más adelante.
 
 ## Versión y migración de proyectos
-- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **5**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
+- **Formato versionado**: `ProjectData.version_proyecto: u32` viaja dentro de `extras` (no en un chunk aparte). `VERSION_PROYECTO` vive en `simplified-io` y hoy vale **7**. Los archivos anteriores a este cambio no tienen el campo y se leen como versión **0**.
 - **Migración antes de convertir**: `importar_glb` no deserializa directamente a `ProjectData`. Primero clona el `extras` como `serde_json::Value` y llama a `migrar_extras`, que trabaja con el JSON en crudo (los nombres de campo pueden haber cambiado), y solo después hace `serde_json::from_value`. Así los errores de campos nuevos no dependen de `#[serde(default)]` disperso por todas las estructuras.
 - **Paso 0 → 1**:
   - Renombra `esfera_segmentos` → `segmentos` (nombre antiguo del mismo dato).
@@ -271,6 +271,8 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Paso 2 → 3**: añade `exportar_como_grupo: true` a cada grupo que no lo tenga (los grupos antiguos se exportaban como nodo padre, así que el valor correcto es `true`).
 - **Paso 3 → 4**: añade `poligono_puntos` (un cuadrado de 1×1) y `poligono_profundidad` (1.0) a las formas que no los tengan. El bucle genérico de campos de `FormaData::new` ya los rellena; el paso queda documentado para que la migración sea explícita.
 - **Paso 4 → 5**: añade `poligono_escala: 1.0` a las formas antiguas. Otra vez lo rellena el bucle genérico con los valores de `FormaData::new`.
+- **Paso 5 → 6**: añade `es_plano: false` a cada grupo que no lo tenga (los planos 2D se añadieron en la versión 6).
+- **Paso 6 → 7**: añade `id` a formas y grupos, `siguiente_id: 1`, `rig: {}` y `animaciones: []`. Después de deserializar, `ProjectData::normalizar_ids()` conserva los ids válidos y reparte ids nuevos a los que estén a cero o repetidos (también dentro de la papelera); deja `siguiente_id` por encima del id más alto. `importar_glb` y `aplicar_proyecto` llaman a esta función, así ningún archivo antiguo ni retocado a mano puede dejar ids duplicados.
 - **Regla para el futuro**: cualquier campo nuevo o renombrado en `ProjectData`, `FormaData` o `GrupoData` debe subir `VERSION_PROYECTO` y añadir su paso en `migrar_extras`. Un archivo con versión mayor que la actual se rechaza con un mensaje claro («se guardó con una versión más nueva… actualiza el programa») en vez de intentar leerlo a medias.
 - **Copia de seguridad**: `importar_glb` marca `ProjectData.migrado_desde` (campo `#[serde(skip)]`, no se guarda) cuando hubo migración. La app lo pasa a `SharedState.migrado_sin_convertir`. La primera vez que se guarde ese proyecto, `guardar_proyecto` llama a `copia_de_seguridad(path)`, que crea `archivo.glb.bak` solo si no existe, y después escribe el archivo nuevo. Así el original queda intacto aunque la migración tenga algún fallo.
 - **Sello de versión al guardar**: `exportar_glb` escribe siempre `extras.version_proyecto = VERSION_PROYECTO`, aunque quien construya el `ProjectData` se olvide de ponerlo. `ruta_copia_de_seguridad` centraliza el nombre `.bak`.
@@ -373,6 +375,14 @@ egui = "0.28", eframe = "0.28" (con `glow`), `egui_glow = "0.28"`, `glow = "0.13
 - **Rutas**: las dos apps comparten `simplified_proyectos/`. `raiz_workspace()` normaliza la ruta con `canonicalize`, así el botón «..» del diálogo funciona bien desde el primer nivel.
 - **Ejecución**: `cargo run` sigue abriendo el modelador; `cargo run -p simplified-animator` abre el animador. La CI compila y prueba las dos apps con `--workspace` sin pasos extra.
 - **Verificación**: se abrió un `.glb`, se exportó una copia a una carpeta temporal, se reabrió la copia y se comprobó que formas, píxeles y resolución coinciden. En un proyecto antiguo la copia sale migrada a la versión actual, como ya hacía el modelador.
+
+## Datos v7 (hito 2 completado)
+- **Ids estables**: `FormaData.id` y `GrupoData.id` (`simplified_core::IdElemento = u64`) identifican cada pieza aunque se reordenen, renombren o agrupen. `0` significa «sin asignar»; la app asigna ids al crear y al migrar. El rig y las animaciones apuntarán a estos ids, no a índices de lista.
+- **Contador**: `ProjectData.siguiente_id` guarda el último id repartido + 1. `SharedState::nuevo_id()` lo incrementa y nunca reutiliza el id de algo que siga en la papelera. El contador se guarda en el `.glb` y se restaura con el historial.
+- **Rig y animaciones vacíos**: `ProjectData.rig: RigData` (`{}` por ahora) y `ProjectData.animaciones: Vec<AnimacionData>` (`[]`). Son structs vacíos en `simplified-core`; H3 y H4 les añadirán campos. El modelador todavía no los edita, pero `SharedState` los conserva en `a_proyecto`, `aplicar_proyecto` y `restaurar`, así que abrir y guardar no borra el trabajo del animador.
+- **Migración**: `VERSION_PROYECTO = 7`. El paso 6 → 7 añade los campos nuevos y `ProjectData::normalizar_ids()` reparte ids únicos a formas, grupos y papelera, conservando los que ya sean válidos. Se llama en `importar_glb` y en `aplicar_proyecto`.
+- **Deshacer más completo**: `restaurar` ahora recupera también `papelera`, `siguiente_id`, `rig` y `animaciones`. Antes, deshacer un borrado devolvía la forma a `formas` pero la dejaba también en la papelera, con el mismo id; ahora una foto del historial es un documento completo y coherente.
+- **Verificación**: se abrió `mi_proyecto.glb` (v0) en el modelador sin guardarlo y se comprobó que el cubo y sus píxeles siguen igual; el archivo real no se modificó. En los tests, un `.glb` exportado contiene `version_proyecto: 7`, ids conservados, `siguiente_id` correcto, `rig: {}` y `animaciones: []`. Total **95 tests** (16 core + 16 geometry + 22 io + 2 materials + 28 modeler + 8 render + 3 ui), `clippy` sin avisos.
 
 ## Ideas en espera (no implementar todavía)
 - **Planos 2D: billboard y animación**: las tres fases de planos con capas ya están hechas; el modo *billboard* (mirar siempre a la cámara) y el arte animado quedan para más adelante.
