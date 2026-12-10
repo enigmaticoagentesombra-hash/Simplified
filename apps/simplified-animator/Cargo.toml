@@ -8,6 +8,7 @@ name = "simplified-animator"
 path = "src/main.rs"
 
 [dependencies]
+simplified-core = { path = "../../crates/simplified-core" }
 simplified-io = { path = "../../crates/simplified-io" }
 simplified-render = { path = "../../crates/simplified-render" }
 simplified-ui = { path = "../../crates/simplified-ui" }

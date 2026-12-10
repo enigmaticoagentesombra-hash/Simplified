@@ -7,9 +7,9 @@ Blender, Unity o Godot.
 Dos programas en el mismo repositorio:
 
 - **Simplified Modeler** (`simplified`): modela y pinta las formas.
-- **Simplified Animator** (`simplified-animator`): abre esos proyectos y,
-  por ahora, los muestra y exporta una copia. Los huesos y las animaciones
-  llegarán en los siguientes hitos.
+- **Simplified Animator** (`simplified-animator`): abre esos proyectos, los
+  muestra, crea un rig automático con un hueso por grupo o forma suelta y
+  permite editarlo. La animación con claves llegará en el siguiente hito.
 
 Hecho en Rust con `egui`/`eframe` y OpenGL (`glow`).
 
@@ -52,6 +52,11 @@ cargo run -p simplified-animator --release
 
 El ejecutable queda en `target/release/simplified-animator` (o
 `simplified-animator.exe` en Windows).
+
+En el animador, abre un `.glb` y pulsa **Crear rig automático** dentro de la
+sección **Rig**. Se crea una raíz y un hueso por cada grupo (o por cada forma
+suelta). Haz clic en un hueso de la lista para seleccionarlo y cambiar su
+nombre, posición, rotación o largo.
 
 ## Plataformas
 

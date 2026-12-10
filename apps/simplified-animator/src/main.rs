@@ -10,8 +10,9 @@
 //! - `simplified-ui`: colores, botones y diálogo de archivos.
 //! - `simplified-io`: lectura y escritura del `.glb`.
 
+use simplified_core::{IdHueso, RigData};
 use simplified_io::{ProjectData, exportar_glb, importar_glb};
-use simplified_render::{CamaraOrbital, Escena, RaizEscena, Renderer};
+use simplified_render::{CamaraOrbital, Escena, RaizEscena, Renderer, segmentos_rig};
 use simplified_ui::{
     AccionDialogo, DialogoArchivo, ModoDialogo, TextosDialogo, boton_primario, configurar_estilo,
     encabezado, subencabezado,
@@ -33,6 +34,8 @@ struct AnimadorApp {
     gl: Option<Arc<glow::Context>>,
     error_visor: Option<String>,
     editor_visible: bool,
+    /// Hueso seleccionado en el editor del rig.
+    hueso_sel: Option<IdHueso>,
     /// Fuerza a subir de nuevo mallas y texturas a la GPU tras abrir un
     /// archivo.
     reconstruir: bool,
@@ -52,6 +55,7 @@ impl Default for AnimadorApp {
             gl: None,
             error_visor: None,
             editor_visible: true,
+            hueso_sel: None,
             reconstruir: true,
         }
     }
@@ -110,6 +114,7 @@ impl AnimadorApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("proyecto")
                         .to_string();
+                    self.hueso_sel = proyecto.rig.huesos.first().map(|h| h.id);
                     self.proyecto = Some(proyecto);
                     self.proyecto_path = Some(ruta.clone());
                     self.mensaje = if migrado {
@@ -206,6 +211,145 @@ impl AnimadorApp {
         }
     }
 
+    /// Sección Rig del editor. Mantiene la selección fuera del préstamo
+    /// mutable del proyecto.
+    fn ui_rig(&mut self, ui: &mut egui::Ui) {
+        let mut seleccion = self.hueso_sel;
+        if let Some(proyecto) = self.proyecto.as_mut() {
+            Self::ui_rig_proyecto(ui, proyecto, &mut seleccion);
+        }
+        self.hueso_sel = seleccion;
+    }
+
+    /// Contenido de la sección Rig: crear el esqueleto automático a partir de
+    /// los grupos/formas y editar el hueso seleccionado.
+    ///
+    /// Es una función aparte para poder prestar `proyecto` como mutable sin
+    /// pelearse con el resto de campos de `AnimadorApp`.
+    fn ui_rig_proyecto(
+        ui: &mut egui::Ui,
+        proyecto: &mut ProjectData,
+        seleccion: &mut Option<IdHueso>,
+    ) {
+        ui.add_space(10.0);
+        subencabezado(ui, "Rig");
+
+        if proyecto.rig.huesos.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Todavía no hay huesos. Se crea uno por grupo y otro por cada forma suelta.",
+                )
+                .small()
+                .color(simplified_ui::TEXTO_SUAVE),
+            );
+            if boton_primario(ui, "Crear rig automático").clicked() {
+                proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
+                *seleccion = proyecto.rig.huesos.first().map(|h| h.id);
+            }
+            return;
+        }
+
+        ui.label(format!("Huesos: {}", proyecto.rig.huesos.len()));
+
+        // La lista se copia para poder seleccionar y después editar sin
+        // mantener dos préstamos del mismo proyecto a la vez.
+        let huesos = proyecto.rig.huesos.clone();
+        for hueso in &huesos {
+            let sangria = "    ".repeat(proyecto.rig.profundidad(hueso.id));
+            let texto = format!("{sangria}{}", hueso.nombre);
+            if ui
+                .selectable_label(*seleccion == Some(hueso.id), texto)
+                .clicked()
+            {
+                *seleccion = Some(hueso.id);
+            }
+        }
+
+        if !proyecto.rig.huesos.iter().any(|h| Some(h.id) == *seleccion) {
+            *seleccion = proyecto.rig.huesos.first().map(|h| h.id);
+        }
+        let Some(id) = *seleccion else {
+            return;
+        };
+
+        // Texto que describe qué pieza mueve el hueso (se calcula antes del
+        // préstamo mutable del hueso).
+        let elemento = proyecto.rig.hueso(id).and_then(|h| h.elemento);
+        let etiqueta = match elemento {
+            Some(id) => {
+                if let Some(grupo) = proyecto.grupos.iter().find(|g| g.id == id) {
+                    format!("Mueve el grupo «{}»", grupo.nombre)
+                } else if let Some(forma) = proyecto.formas.iter().find(|f| f.id == id) {
+                    format!("Mueve la forma «{}»", forma.nombre)
+                } else {
+                    format!("Mueve el elemento {id} (ya no existe)")
+                }
+            }
+            None => "Raíz: mueve todo el esqueleto".to_string(),
+        };
+
+        let Some(hueso) = proyecto.rig.hueso_mut(id) else {
+            return;
+        };
+        ui.add_space(6.0);
+        subencabezado(ui, "Hueso seleccionado");
+        ui.label(
+            egui::RichText::new(etiqueta)
+                .small()
+                .color(simplified_ui::TEXTO_SUAVE),
+        );
+
+        ui.horizontal(|ui| {
+            ui.label("Nombre:");
+            ui.add(
+                egui::TextEdit::singleline(&mut hueso.nombre)
+                    .desired_width(170.0)
+                    .hint_text("Hueso"),
+            );
+        });
+
+        subencabezado(ui, "Posición (respecto al padre)");
+        ui.horizontal_wrapped(|ui| {
+            for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
+                ui.label(*eje);
+                ui.add(
+                    egui::DragValue::new(&mut hueso.posicion[i])
+                        .speed(0.01)
+                        .fixed_decimals(2),
+                );
+            }
+        });
+
+        subencabezado(ui, "Rotación de reposo");
+        ui.horizontal_wrapped(|ui| {
+            for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
+                ui.label(*eje);
+                let mut grados = hueso.rotacion[i].to_degrees();
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut grados)
+                            .speed(0.5)
+                            .suffix("°")
+                            .fixed_decimals(1),
+                    )
+                    .changed()
+                {
+                    hueso.rotacion[i] = grados.to_radians();
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Largo:");
+            ui.add(
+                egui::DragValue::new(&mut hueso.largo)
+                    .speed(0.01)
+                    .range(0.01..=100.0)
+                    .fixed_decimals(2),
+            );
+        });
+    }
+
     /// Panel flotante con la sección Proyecto. Es el sitio donde irán
     /// apareciendo Rig y Animación en los siguientes hitos.
     fn ui_editor(&mut self, ctx: &egui::Context) {
@@ -227,6 +371,7 @@ impl AnimadorApp {
                         ui.label(format!("Nombre: {}", self.proyecto_nombre));
                         ui.label(format!("Formas: {}", proyecto.formas.len()));
                         ui.label(format!("Grupos: {}", proyecto.grupos.len()));
+                        ui.label(format!("Huesos: {}", proyecto.rig.huesos.len()));
                         ui.label(format!(
                             "Textura: {} × {} px",
                             proyecto.tex_size, proyecto.tex_size
@@ -265,6 +410,8 @@ impl AnimadorApp {
                     }
                 });
 
+                self.ui_rig(ui);
+
                 if !self.mensaje.is_empty() {
                     ui.add_space(6.0);
                     subencabezado(ui, "Mensaje");
@@ -283,6 +430,28 @@ impl eframe::App for AnimadorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sincronizar_visor();
 
+        // Segmentos del esqueleto en coordenadas del mundo. El hueso
+        // seleccionado se dibuja en otro color para localizarlo.
+        let (segmentos, segmento_sel) = match &self.proyecto {
+            Some(proyecto) if !proyecto.rig.huesos.is_empty() => {
+                let todos = segmentos_rig(&proyecto.rig);
+                let mut normales = Vec::new();
+                let mut elegido = Vec::new();
+                for (i, hueso) in proyecto.rig.huesos.iter().enumerate() {
+                    let Some(segmento) = todos.get(i) else {
+                        continue;
+                    };
+                    if Some(hueso.id) == self.hueso_sel {
+                        elegido.push(*segmento);
+                    } else {
+                        normales.push(*segmento);
+                    }
+                }
+                (normales, elegido)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+
         // Visor 3D a pantalla completa, detrás del editor flotante.
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -295,6 +464,8 @@ impl eframe::App for AnimadorApp {
                     let visor = visor.clone();
                     let camara = self.camara;
                     let raiz = self.raiz;
+                    let segmentos = segmentos.clone();
+                    let segmento_sel = segmento_sel.clone();
                     ui.painter().add(egui::PaintCallback {
                         rect,
                         callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -310,6 +481,26 @@ impl eframe::App for AnimadorApp {
                                     &camara,
                                     &raiz,
                                 );
+                                if !segmentos.is_empty() {
+                                    renderer.dibujar_segmentos(
+                                        painter.gl(),
+                                        [px.width_px, px.height_px],
+                                        &camara,
+                                        &raiz,
+                                        &segmentos,
+                                        [0.98, 0.55, 0.12],
+                                    );
+                                }
+                                if !segmento_sel.is_empty() {
+                                    renderer.dibujar_segmentos(
+                                        painter.gl(),
+                                        [px.width_px, px.height_px],
+                                        &camara,
+                                        &raiz,
+                                        &segmento_sel,
+                                        [0.0, 0.92, 1.0],
+                                    );
+                                }
                             }
                         })),
                     });

@@ -596,8 +596,9 @@ fn guardar_proyecto(state: &mut SharedState, path: &Path) -> Result<String, Stri
 fn aplicar_proyecto(state: &mut SharedState, mut data: ProjectData, nombre: String, path: PathBuf) {
     let migrado = data.migrado_desde.is_some();
     // Por si el proyecto llegó sin ids (tests, archivos retocados a mano):
-    // aquí se garantiza que todas las formas y grupos tengan uno único.
+    // aquí se garantiza que todas las formas, grupos y huesos tengan uno único.
     data.normalizar_ids();
+    data.rig.normalizar_ids();
     state.formas = data.formas;
     state.forma_activa = data.forma_activa.min(state.formas.len().saturating_sub(1));
     state.tex_size = data.tex_size;

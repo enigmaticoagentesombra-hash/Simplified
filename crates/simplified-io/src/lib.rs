@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 7;
+pub const VERSION_PROYECTO: u32 = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -736,6 +736,7 @@ pub fn importar_glb(path: &Path) -> Result<ProjectData, String> {
     // Los archivos antiguos no tenían ids; si alguno viene a cero o repetido
     // (por una edición manual), se corrige aquí antes de tocar la escena.
     data.normalizar_ids();
+    data.rig.normalizar_ids();
     // Lo que ya cumplió 48 horas en la papelera se descarta al abrir.
     limpiar_papelera(&mut data.papelera, ahora_unix());
     Ok(data)
@@ -812,6 +813,13 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
     obj.entry("siguiente_id").or_insert(serde_json::json!(1));
     obj.entry("rig").or_insert(serde_json::json!({}));
     obj.entry("animaciones").or_insert(serde_json::json!([]));
+    // v8 añadió los huesos dentro del rig. Un archivo v7 trae `rig: {}`; se
+    // completa aquí y, después de deserializar, `RigData::normalizar_ids`
+    // reparte ids únicos a los huesos que vengan sin id o repetidos.
+    if let Some(rig) = obj.get_mut("rig").and_then(|v| v.as_object_mut()) {
+        rig.entry("huesos").or_insert(serde_json::json!([]));
+        rig.entry("siguiente_id").or_insert(serde_json::json!(1));
+    }
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -1226,6 +1234,41 @@ mod tests {
     }
 
     #[test]
+    fn v8_completa_el_rig_vacio_de_un_proyecto_v7() {
+        let proyecto = proyecto_de_prueba();
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(7);
+        // Los proyectos v7 guardaban el rig como un objeto vacío.
+        extras["rig"] = serde_json::json!({});
+
+        let path = ruta("v7_rig_vacio.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v7 debe migrar a v8");
+        assert_eq!(data.migrado_desde, Some(7));
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert!(data.rig.huesos.is_empty());
+        assert_eq!(data.rig.siguiente_id, 1);
+    }
+
+    #[test]
+    fn roundtrip_conserva_el_rig() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
+        assert!(!proyecto.rig.huesos.is_empty());
+
+        let path = ruta("rig.glb");
+        exportar_glb(&proyecto, &path).unwrap();
+        let data = importar_glb(&path).unwrap();
+
+        assert_eq!(data.rig, proyecto.rig, "el rig debe volver igual");
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+    }
+
+    #[test]
     fn normalizar_ids_corrige_ceros_y_repetidos() {
         let mut proyecto = proyecto_de_prueba();
         proyecto.formas[0].id = 0;
@@ -1274,7 +1317,10 @@ mod tests {
         assert_eq!(data.siguiente_id, 20);
         assert_eq!(data.rig, RigData::default());
         assert!(data.animaciones.is_empty());
-        assert_eq!(json_de_glb(&path)["extras"]["rig"], serde_json::json!({}));
+        assert_eq!(
+            json_de_glb(&path)["extras"]["rig"],
+            serde_json::json!({ "huesos": [], "siguiente_id": 1 })
+        );
     }
 
     #[test]

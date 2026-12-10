@@ -18,7 +18,7 @@ use glow::HasContext;
 use nalgebra::{
     Matrix3, Matrix4, Perspective3, Point3, Translation3, UnitQuaternion, Vector3, Vector4,
 };
-use simplified_core::{FormaData, FormaTipo, GrupoData, mallas_forma};
+use simplified_core::{FormaData, FormaTipo, GrupoData, IdHueso, RigData, mallas_forma};
 use simplified_geometry::MallaDatos;
 use simplified_materials::{
     CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, EJES_FRAGMENT_SRC, EJES_VERTEX_SRC, PBR_FRAGMENT_SRC,
@@ -613,6 +613,9 @@ pub struct Renderer {
     vao_ejes: glow::VertexArray,
     vbo_ejes: glow::Buffer,
     num_vertices_ejes: i32,
+    /// Vértices dinámicos para dibujar el esqueleto encima de la escena.
+    vao_huesos: glow::VertexArray,
+    vbo_huesos: glow::Buffer,
     formas: Vec<GpuForma>,
     plan: Vec<PlanForma>,
     tex_size: usize,
@@ -645,6 +648,22 @@ impl Renderer {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             (vao, vbo)
         };
+        // El esqueleto reutiliza el programa de color por vértice de los ejes,
+        // pero con un búfer dinámico propio que se rellena en cada frame.
+        let (vao_huesos, vbo_huesos) = unsafe {
+            let vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(vao));
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let paso = (6 * std::mem::size_of::<f32>()) as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, paso, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, paso, 12);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            (vao, vbo)
+        };
         Ok(Self {
             programa,
             cielo,
@@ -653,6 +672,8 @@ impl Renderer {
             vao_ejes,
             vbo_ejes,
             num_vertices_ejes,
+            vao_huesos,
+            vbo_huesos,
             formas: Vec::new(),
             plan: Vec::new(),
             tex_size: 0,
@@ -779,6 +800,8 @@ impl Renderer {
             gl.delete_program(self.cielo.id);
             gl.delete_vertex_array(self.vao_ejes);
             gl.delete_buffer(self.vbo_ejes);
+            gl.delete_vertex_array(self.vao_huesos);
+            gl.delete_buffer(self.vbo_huesos);
             gl.delete_program(self.ejes.id);
         }
     }
@@ -870,6 +893,63 @@ impl Renderer {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
+            gl.depth_mask(true);
+        }
+    }
+
+    /// Dibuja segmentos de línea en coordenadas del mundo, **encima** de las
+    /// formas (sin prueba de profundidad).
+    ///
+    /// Lo usa el animador para mostrar el esqueleto: así los huesos no quedan
+    /// escondidos dentro de la malla mientras se editan. Cada segmento es
+    /// `[x0, y0, z0, x1, y1, z1]` y comparte el `color` indicado.
+    pub fn dibujar_segmentos(
+        &self,
+        gl: &glow::Context,
+        vista_px: [i32; 2],
+        camara: &CamaraOrbital,
+        raiz: &RaizEscena,
+        segmentos: &[[f32; 6]],
+        color: [f32; 3],
+    ) {
+        let [ancho_px, alto_px] = vista_px;
+        if segmentos.is_empty() || ancho_px <= 0 || alto_px <= 0 {
+            return;
+        }
+        let aspecto = ancho_px as f32 / alto_px.max(1) as f32;
+        let vista = camara.vista();
+        let proyeccion = camara.proyeccion(aspecto);
+        let mvp = proyeccion * vista * raiz.matriz();
+
+        let mut vertices = Vec::with_capacity(segmentos.len() * 2 * 6);
+        for s in segmentos {
+            for extremo in 0..2 {
+                let base = extremo * 3;
+                vertices.extend_from_slice(&[s[base], s[base + 1], s[base + 2]]);
+                vertices.extend_from_slice(&color);
+            }
+        }
+
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo_huesos));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&vertices),
+                glow::DYNAMIC_DRAW,
+            );
+            gl.use_program(Some(self.ejes.id));
+            gl.bind_vertex_array(Some(self.vao_huesos));
+            gl.uniform_matrix_4_f32_slice(self.ejes.u_mvp.as_ref(), false, mvp.as_slice());
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.line_width(3.0);
+            gl.draw_arrays(glow::LINES, 0, (vertices.len() / 6) as i32);
+            gl.line_width(1.0);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.use_program(None);
             gl.depth_mask(true);
         }
     }
@@ -996,6 +1076,52 @@ fn separar_para_dibujo(
         db.total_cmp(&da)
     });
     (opacas, transparentes)
+}
+
+/// Calcula los segmentos visibles del esqueleto en coordenadas del mundo.
+///
+/// Cada hueso se dibuja desde su cabeza hasta su cola. La cabeza es la
+/// transformación del hueso aplicada al origen; la cola avanza `largo` sobre
+/// el eje Y local, que es la convención de Blender. La posición y la rotación
+/// de un hueso son relativas a su padre, así que mover la raíz mueve todo el
+/// esqueleto.
+pub fn segmentos_rig(rig: &RigData) -> Vec<[f32; 6]> {
+    fn mundo(
+        rig: &RigData,
+        id: IdHueso,
+        cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
+        en_curso: &mut HashSet<IdHueso>,
+    ) -> Matrix4<f32> {
+        if let Some(m) = cache.get(&id) {
+            return *m;
+        }
+        let Some(hueso) = rig.hueso(id) else {
+            return Matrix4::identity();
+        };
+        // Un padre repetido (ciclo) se trata como raíz para no colgarse.
+        if !en_curso.insert(id) {
+            return Matrix4::identity();
+        }
+        let base = match hueso.padre {
+            Some(padre) if padre != id => mundo(rig, padre, cache, en_curso),
+            _ => Matrix4::identity(),
+        };
+        let local = matriz_de_transformacion(hueso.posicion, hueso.rotacion, [1.0, 1.0, 1.0]);
+        let resultado = base * local;
+        en_curso.remove(&id);
+        cache.insert(id, resultado);
+        resultado
+    }
+
+    let mut cache = std::collections::HashMap::new();
+    let mut segmentos = Vec::with_capacity(rig.huesos.len());
+    for hueso in &rig.huesos {
+        let m = mundo(rig, hueso.id, &mut cache, &mut HashSet::new());
+        let cabeza = m.transform_point(&Point3::origin());
+        let cola = m.transform_point(&Point3::new(0.0, hueso.largo.max(0.0), 0.0));
+        segmentos.push([cabeza.x, cabeza.y, cabeza.z, cola.x, cola.y, cola.z]);
+    }
+    segmentos
 }
 
 fn matriz_de_transformacion(
@@ -1135,6 +1261,42 @@ mod tests {
         // La cámara está en z=20: primero la más lejana (z=0), después z=1
         // y por último la más cercana (z=10).
         assert_eq!(transparentes, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn los_huesos_se_dibujan_desde_la_cabeza_hasta_la_cola() {
+        use simplified_core::{HuesoData, RigData};
+
+        let rig = RigData {
+            huesos: vec![
+                HuesoData {
+                    id: 1,
+                    nombre: "Raíz".into(),
+                    padre: None,
+                    elemento: None,
+                    posicion: [0.0, 0.0, 0.0],
+                    rotacion: [0.0, 0.0, 0.0],
+                    largo: 1.0,
+                },
+                HuesoData {
+                    id: 2,
+                    nombre: "Hijo".into(),
+                    padre: Some(1),
+                    elemento: Some(10),
+                    posicion: [1.0, 2.0, 3.0],
+                    rotacion: [0.0, 0.0, 0.0],
+                    largo: 0.5,
+                },
+            ],
+            siguiente_id: 3,
+        };
+
+        let segmentos = segmentos_rig(&rig);
+        assert_eq!(segmentos.len(), 2);
+        // Raíz: del origen a 1 unidad sobre Y.
+        assert_eq!(segmentos[0], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        // Hijo: su posición es relativa al padre, que está en el origen.
+        assert_eq!(segmentos[1], [1.0, 2.0, 3.0, 1.0, 2.5, 3.0]);
     }
 
     #[test]

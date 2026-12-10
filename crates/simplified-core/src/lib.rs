@@ -64,17 +64,243 @@ pub fn contorno_cuadrado_por_defecto() -> Vec<[f32; 2]> {
 /// apuntar a sus piezas, en vez de depender de la posición en las listas.
 pub type IdElemento = u64;
 
+/// Identificador estable de un hueso dentro del rig.
+pub type IdHueso = u64;
+
+/// Un hueso del esqueleto.
+///
+/// La transformación (`posicion`, `rotacion`) es la **pose de reposo** y se
+/// guarda en el espacio del hueso padre. El `elemento` dice qué forma o grupo
+/// mueve este hueso; como los ids de formas y grupos son únicos entre sí, no
+/// hace falta distinguir el tipo.
+///
+/// La animación todavía no existe: en el hito H3 solo se crea y edita el rig.
+/// Las claves de pose se añadirán en H4.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HuesoData {
+    /// Identificador estable del hueso.
+    #[serde(default)]
+    pub id: IdHueso,
+    #[serde(default = "nombre_hueso_por_defecto")]
+    pub nombre: String,
+    /// Hueso padre. `None` significa que es una raíz.
+    #[serde(default)]
+    pub padre: Option<IdHueso>,
+    /// Forma o grupo que controla este hueso. `None` en la raíz.
+    #[serde(default)]
+    pub elemento: Option<IdElemento>,
+    /// Posición de la cabeza del hueso respecto al padre.
+    #[serde(default)]
+    pub posicion: [f32; 3],
+    /// Rotación de reposo en radianes, igual que en formas y grupos.
+    #[serde(default)]
+    pub rotacion: [f32; 3],
+    /// Longitud con la que se dibuja el hueso. No afecta a la transformación.
+    #[serde(default = "largo_hueso_por_defecto")]
+    pub largo: f32,
+}
+
+impl Default for HuesoData {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            nombre: nombre_hueso_por_defecto(),
+            padre: None,
+            elemento: None,
+            posicion: [0.0; 3],
+            rotacion: [0.0; 3],
+            largo: largo_hueso_por_defecto(),
+        }
+    }
+}
+
+fn nombre_hueso_por_defecto() -> String {
+    "Hueso".into()
+}
+
+fn largo_hueso_por_defecto() -> f32 {
+    0.5
+}
+
+fn siguiente_id_hueso_por_defecto() -> IdHueso {
+    1
+}
+
 /// Esqueleto del proyecto.
 ///
-/// En la versión 7 todavía no contiene huesos: el auto-rig y su edición
-/// llegan en el hito H3. Existe ya para que abrir un proyecto en el
-/// modelador y volver a guardarlo no borre el rig que escriba el animador.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RigData {}
+/// En H3 se crea automáticamente: una raíz en el origen y un hueso por cada
+/// grupo (o por cada forma suelta, para que nada quede sin controlar). El
+/// usuario puede renombrar y mover los huesos desde el animador.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RigData {
+    #[serde(default)]
+    pub huesos: Vec<HuesoData>,
+    /// Último id de hueso repartido + 1.
+    #[serde(default = "siguiente_id_hueso_por_defecto")]
+    pub siguiente_id: IdHueso,
+}
+
+impl Default for RigData {
+    fn default() -> Self {
+        Self {
+            huesos: Vec::new(),
+            siguiente_id: 1,
+        }
+    }
+}
+
+impl RigData {
+    /// Crea un rig sencillo a partir de los grupos y las formas del proyecto.
+    ///
+    /// Hay una raíz en el origen y, colgando de ella, un hueso por grupo. Las
+    /// formas que no pertenecen a ningún grupo reciben su propio hueso para
+    /// que también se puedan animar. Los huesos se colocan en la posición y
+    /// rotación de reposo del grupo o la forma.
+    pub fn automatico(formas: &[FormaData], grupos: &[GrupoData]) -> Self {
+        use std::collections::HashSet;
+
+        let mut huesos = Vec::new();
+        let mut usados = HashSet::new();
+        let mut siguiente = 1;
+
+        let raiz_id = siguiente;
+        siguiente += 1;
+        usados.insert("Raíz".to_string());
+        huesos.push(HuesoData {
+            id: raiz_id,
+            nombre: "Raíz".into(),
+            padre: None,
+            elemento: None,
+            posicion: [0.0; 3],
+            rotacion: [0.0; 3],
+            largo: 1.0,
+        });
+
+        for grupo in grupos {
+            let nombre = nombre_hueso_unico(&mut usados, &grupo.nombre, "Grupo");
+            huesos.push(HuesoData {
+                id: siguiente,
+                nombre,
+                padre: Some(raiz_id),
+                elemento: Some(grupo.id),
+                posicion: grupo.posicion,
+                rotacion: grupo.rotacion,
+                largo: 0.5,
+            });
+            siguiente += 1;
+        }
+
+        for forma in formas {
+            if forma.grupo.is_some() {
+                continue;
+            }
+            let nombre = nombre_hueso_unico(&mut usados, &forma.nombre, "Forma");
+            huesos.push(HuesoData {
+                id: siguiente,
+                nombre,
+                padre: Some(raiz_id),
+                elemento: Some(forma.id),
+                posicion: forma.posicion,
+                rotacion: forma.rotacion,
+                largo: 0.5,
+            });
+            siguiente += 1;
+        }
+
+        Self {
+            huesos,
+            siguiente_id: siguiente,
+        }
+    }
+
+    /// Busca un hueso por su id.
+    pub fn hueso(&self, id: IdHueso) -> Option<&HuesoData> {
+        self.huesos.iter().find(|h| h.id == id)
+    }
+
+    /// Busca un hueso por su id para editarlo.
+    pub fn hueso_mut(&mut self, id: IdHueso) -> Option<&mut HuesoData> {
+        self.huesos.iter_mut().find(|h| h.id == id)
+    }
+
+    /// Devuelve el siguiente id libre para un hueso nuevo.
+    pub fn nuevo_id(&mut self) -> IdHueso {
+        let id = self.siguiente_id.max(1);
+        self.siguiente_id = id + 1;
+        id
+    }
+
+    /// Cantidad de huesos que cuelgan de `id` (sin contarlo a él).
+    ///
+    /// Se usa para dibujar la lista del rig con sangría. Un padre inexistente
+    /// o un ciclo se tratan como raíz, así que nunca se cuelga la interfaz.
+    pub fn profundidad(&self, id: IdHueso) -> usize {
+        let mut profundidad = 0;
+        let mut actual = self.hueso(id).and_then(|h| h.padre);
+        let mut visitados = std::collections::HashSet::new();
+        while let Some(padre) = actual {
+            if !visitados.insert(padre) || profundidad > self.huesos.len() {
+                break;
+            }
+            profundidad += 1;
+            actual = self.hueso(padre).and_then(|h| h.padre);
+        }
+        profundidad
+    }
+
+    /// Reparte ids únicos a los huesos que no los tengan o estén repetidos.
+    ///
+    /// Al abrir un proyecto se llama junto a `ProjectData::normalizar_ids`:
+    /// un archivo retocado a mano (o un rig creado por una versión anterior)
+    /// nunca puede dejar dos huesos con el mismo id.
+    pub fn normalizar_ids(&mut self) -> bool {
+        let maximo = self.huesos.iter().map(|h| h.id).max().unwrap_or(0);
+        let mut siguiente = self.siguiente_id.max(maximo.saturating_add(1)).max(1);
+        let mut usados = std::collections::HashSet::new();
+        let mut cambiado = false;
+
+        for hueso in &mut self.huesos {
+            if hueso.id != 0 && usados.insert(hueso.id) {
+                continue;
+            }
+            hueso.id = siguiente;
+            usados.insert(siguiente);
+            siguiente += 1;
+            cambiado = true;
+        }
+
+        if self.siguiente_id != siguiente {
+            self.siguiente_id = siguiente;
+            cambiado = true;
+        }
+        cambiado
+    }
+}
+
+/// Devuelve un nombre que no esté repetido dentro del rig.
+fn nombre_hueso_unico(
+    usados: &mut std::collections::HashSet<String>,
+    base: &str,
+    respaldo: &str,
+) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { respaldo } else { base };
+    if usados.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let candidato = format!("{base} ({n})");
+        if usados.insert(candidato.clone()) {
+            return candidato;
+        }
+        n += 1;
+    }
+}
 
 /// Animación guardada en el proyecto.
 ///
-/// En la versión 7 la lista está vacía; la línea de tiempo y las animaciones
+/// En la versión 8 la lista está vacía; la línea de tiempo y las animaciones
 /// prefabricadas llegan en el hito H4. Igual que `RigData`, se guarda ya para
 /// que el modelador no descarte lo que añada el animador.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -922,5 +1148,78 @@ mod tests {
         assert_eq!(limpiar_papelera(&mut papelera, ahora), 1);
         assert_eq!(papelera.len(), 1);
         assert_eq!(papelera[0].nombre(), "vieja");
+    }
+
+    #[test]
+    fn el_rig_automatico_cuelga_un_hueso_de_cada_grupo_y_forma_suelta() {
+        let mut grupo = GrupoData::new();
+        grupo.id = 10;
+        grupo.nombre = "Torso".into();
+        grupo.posicion = [0.0, 1.0, 0.0];
+
+        let mut dentro = FormaData::new(FormaTipo::Cubo, 8, "Dentro".into());
+        dentro.id = 11;
+        dentro.grupo = Some(0);
+
+        let mut suelta = FormaData::new(FormaTipo::Cubo, 8, "Suelta".into());
+        suelta.id = 12;
+        suelta.posicion = [2.0, 0.0, 0.0];
+
+        let rig = RigData::automatico(&[dentro, suelta], &[grupo]);
+
+        assert_eq!(rig.huesos.len(), 3, "raíz + grupo + forma suelta");
+        assert_eq!(rig.huesos[0].padre, None);
+        assert_eq!(rig.huesos[0].elemento, None);
+        assert_eq!(rig.huesos[1].elemento, Some(10));
+        assert_eq!(rig.huesos[1].posicion, [0.0, 1.0, 0.0]);
+        assert_eq!(rig.huesos[2].elemento, Some(12));
+        assert_eq!(rig.huesos[2].padre, Some(rig.huesos[0].id));
+        assert_eq!(rig.siguiente_id, 4);
+        assert!(rig.huesos.iter().all(|h| h.id != 0));
+        assert!(
+            rig.huesos
+                .iter()
+                .all(|h| h.padre.is_none_or(|p| rig.hueso(p).is_some())),
+            "todos los padres existen"
+        );
+    }
+
+    #[test]
+    fn los_nombres_de_hueso_no_se_repiten() {
+        let mut grupo = GrupoData::new();
+        grupo.id = 1;
+        grupo.nombre = "Brazo".into();
+        let mut forma = FormaData::new(FormaTipo::Cubo, 8, "Brazo".into());
+        forma.id = 2;
+        let rig = RigData::automatico(&[forma], &[grupo]);
+        let nombres: std::collections::HashSet<_> =
+            rig.huesos.iter().map(|h| h.nombre.clone()).collect();
+        assert_eq!(nombres.len(), rig.huesos.len());
+    }
+
+    #[test]
+    fn normalizar_el_rig_reparte_ids_unicos() {
+        let mut rig = RigData {
+            siguiente_id: 0,
+            huesos: vec![
+                HuesoData {
+                    id: 0,
+                    ..Default::default()
+                },
+                HuesoData {
+                    id: 5,
+                    ..Default::default()
+                },
+                HuesoData {
+                    id: 5,
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(rig.normalizar_ids());
+        let ids: std::collections::HashSet<_> = rig.huesos.iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(rig.huesos.iter().all(|h| h.id != 0));
+        assert_eq!(rig.siguiente_id, 8);
     }
 }

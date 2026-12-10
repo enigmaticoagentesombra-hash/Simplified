@@ -3088,6 +3088,7 @@ dependencies = [
  "egui",
  "egui_glow",
  "glow",
+ "simplified-core",
  "simplified-io",
  "simplified-render",
  "simplified-ui",
