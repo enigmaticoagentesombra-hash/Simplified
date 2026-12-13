@@ -10,15 +10,66 @@
 //! - `simplified-ui`: colores, botones y diálogo de archivos.
 //! - `simplified-io`: lectura y escritura del `.glb`.
 
-use simplified_core::{IdHueso, RigData};
+use simplified_core::{HuesoData, IdHueso, RigData};
 use simplified_io::{ProjectData, exportar_glb, importar_glb};
-use simplified_render::{CamaraOrbital, Escena, RaizEscena, Renderer, segmentos_rig};
+use simplified_render::{
+    CamaraOrbital, Escena, RaizEscena, Renderer, hueso_entre, proyectar_ndc, punto_en_plano_camara,
+    segmentos_rig,
+};
 use simplified_ui::{
     AccionDialogo, DialogoArchivo, ModoDialogo, TextosDialogo, boton_primario, configurar_estilo,
     encabezado, subencabezado,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Arrastre del corazón con el botón izquierdo.
+///
+/// `plano` es el punto fijo del plano de cámara (la posición inicial del
+/// corazón) y `offset` evita que el corazón salte al píxel exacto del ratón.
+#[derive(Clone, Copy, Debug)]
+struct ArrastreCorazon {
+    hueso: IdHueso,
+    plano: [f32; 3],
+    offset: [f32; 3],
+}
+
+/// Primer punto de un hueso que se está creando con dos clics derechos.
+#[derive(Clone, Copy, Debug)]
+struct CreandoHueso {
+    /// Hueso del que cuelga el nuevo (el corazón o la punta de otro hueso).
+    padre: IdHueso,
+    /// `true` si el hueso sale de la cola del padre; `false` si sale de su
+    /// cabeza (el corazón).
+    desde_cola: bool,
+}
+
+/// Corazón ya proyectado a la pantalla, para dibujarlo y detectar el ratón.
+struct CorazonDibujo {
+    id: IdHueso,
+    centro: egui::Pos2,
+    seleccionado: bool,
+    hover: bool,
+}
+
+/// Punta de un hueso proyectada a la pantalla. Sirve para empezar un hueso
+/// nuevo desde ahí con el botón derecho.
+struct PuntaDibujo {
+    id: IdHueso,
+    centro: egui::Pos2,
+    hover: bool,
+}
+
+/// Todo lo que hay que dibujar del rig en un fotograma.
+#[derive(Default)]
+struct DibujoRig {
+    segmentos: Vec<[f32; 6]>,
+    segmento_sel: Vec<[f32; 6]>,
+    corazones: Vec<CorazonDibujo>,
+    puntas: Vec<PuntaDibujo>,
+    /// Línea provisional mientras se elige el destino de un hueso nuevo.
+    preview: Option<[egui::Pos2; 2]>,
+}
 
 /// Estado de la aplicación. Es pequeño a propósito: el animador todavía no
 /// modifica el proyecto, solo lo abre, lo muestra y exporta una copia.
@@ -36,6 +87,13 @@ struct AnimadorApp {
     editor_visible: bool,
     /// Hueso seleccionado en el editor del rig.
     hueso_sel: Option<IdHueso>,
+    /// Corazón que se está arrastrando en el visor.
+    arrastrando_corazon: Option<ArrastreCorazon>,
+    /// Esperando el segundo clic derecho para crear un hueso.
+    creando: Option<CreandoHueso>,
+    /// Aviso breve de la sección Rig (por ejemplo, si el clic no cayó en un
+    /// punto válido).
+    aviso_rig: String,
     /// Fuerza a subir de nuevo mallas y texturas a la GPU tras abrir un
     /// archivo.
     reconstruir: bool,
@@ -56,6 +114,9 @@ impl Default for AnimadorApp {
             error_visor: None,
             editor_visible: true,
             hueso_sel: None,
+            arrastrando_corazon: None,
+            creando: None,
+            aviso_rig: String::new(),
             reconstruir: true,
         }
     }
@@ -115,6 +176,9 @@ impl AnimadorApp {
                         .unwrap_or("proyecto")
                         .to_string();
                     self.hueso_sel = proyecto.rig.huesos.first().map(|h| h.id);
+                    self.arrastrando_corazon = None;
+                    self.creando = None;
+                    self.aviso_rig.clear();
                     self.proyecto = Some(proyecto);
                     self.proyecto_path = Some(ruta.clone());
                     self.mensaje = if migrado {
@@ -189,8 +253,22 @@ impl AnimadorApp {
 
     /// Cámara orbital con el ratón: izquierdo gira, derecho/central desplaza,
     /// rueda acerca y doble clic vuelve a la vista inicial.
-    fn procesar_camara(&mut self, ctx: &egui::Context, respuesta: &egui::Response) {
-        if respuesta.dragged_by(egui::PointerButton::Primary) {
+    ///
+    /// Mientras se arrastra el corazón, el botón izquierdo mueve el corazón y
+    /// no la cámara. Se comprueba ya en el fotograma en que empieza el
+    /// arrastre para que la vista no dé un salto.
+    fn procesar_camara(
+        &mut self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        respuesta: &egui::Response,
+    ) {
+        let empieza_sobre_corazon = respuesta.drag_started_by(egui::PointerButton::Primary)
+            && self.raton_sobre_corazon(ctx, rect);
+        if self.arrastrando_corazon.is_none()
+            && !empieza_sobre_corazon
+            && respuesta.dragged_by(egui::PointerButton::Primary)
+        {
             let d = respuesta.drag_delta();
             self.camara.girar(d.x, d.y);
         }
@@ -206,23 +284,313 @@ impl AnimadorApp {
                 self.camara.acercar(rueda);
             }
         }
-        if respuesta.double_clicked() {
+        if respuesta.double_clicked() && !self.raton_sobre_corazon(ctx, rect) {
             self.camara = CamaraOrbital::default();
         }
+    }
+
+    /// ¿Está el ratón sobre el corazón? Se usa antes de girar la cámara.
+    fn raton_sobre_corazon(&self, ctx: &egui::Context, rect: egui::Rect) -> bool {
+        let Some(proyecto) = &self.proyecto else {
+            return false;
+        };
+        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return false;
+        };
+        let aspecto = rect.width().max(1.0) / rect.height().max(1.0);
+        let segmentos = segmentos_rig(&proyecto.rig);
+        proyecto.rig.huesos.iter().zip(segmentos).any(|(hueso, s)| {
+            if hueso.padre.is_some() {
+                return false;
+            }
+            proyectar_ndc(&self.camara, aspecto, &self.raiz, [s[0], s[1], s[2]])
+                .map(|ndc| {
+                    let pantalla = egui::pos2(
+                        rect.left() + (ndc[0] * 0.5 + 0.5) * rect.width(),
+                        rect.top() + (0.5 - ndc[1] * 0.5) * rect.height(),
+                    );
+                    (pos - pantalla).length() <= 16.0
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Lee el ratón sobre el visor, actualiza el rig y devuelve lo que hay
+    /// que dibujar.
+    ///
+    /// - Botón izquierdo sobre un hueso: lo selecciona.
+    /// - Arrastrar el corazón: lo mueve sobre el plano de la cámara y todo el
+    ///   esqueleto lo sigue.
+    /// - Clic derecho en el corazón (o en la punta de un hueso) y otro clic
+    ///   derecho en el destino: crea un hueso entre los dos puntos.
+    fn procesar_rig(
+        &mut self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        respuesta: &egui::Response,
+    ) -> DibujoRig {
+        let mut dibujo = DibujoRig::default();
+        let Some(proyecto) = self.proyecto.as_mut() else {
+            return dibujo;
+        };
+        let aspecto = rect.width().max(1.0) / rect.height().max(1.0);
+        let camara = self.camara;
+        let raiz = self.raiz;
+        let puntero = ctx.input(|i| i.pointer.latest_pos());
+
+        // Pasar de coordenadas de escena a píxeles de la pantalla.
+        let a_pantalla = |p: [f32; 3]| -> Option<egui::Pos2> {
+            let ndc = proyectar_ndc(&camara, aspecto, &raiz, p)?;
+            Some(egui::pos2(
+                rect.left() + (ndc[0] * 0.5 + 0.5) * rect.width(),
+                rect.top() + (0.5 - ndc[1] * 0.5) * rect.height(),
+            ))
+        };
+        // Pasar de un píxel al plano de cámara que pasa por `plano`.
+        let a_escena = |pos: egui::Pos2, plano: [f32; 3]| -> Option<[f32; 3]> {
+            let ndc = [
+                (pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0,
+                1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0,
+            ];
+            punto_en_plano_camara(&camara, aspecto, &raiz, ndc, plano)
+        };
+
+        let segmentos = segmentos_rig(&proyecto.rig);
+        let mut corazones = Vec::new();
+        let mut puntas = Vec::new();
+        let mut huesos_pantalla = Vec::new();
+
+        for (i, hueso) in proyecto.rig.huesos.iter().enumerate() {
+            let Some(segmento) = segmentos.get(i) else {
+                continue;
+            };
+            let cabeza = a_pantalla([segmento[0], segmento[1], segmento[2]]);
+            let cola = a_pantalla([segmento[3], segmento[4], segmento[5]]);
+            if let (Some(cabeza), Some(cola)) = (cabeza, cola) {
+                huesos_pantalla.push((hueso.id, [cabeza, cola]));
+            }
+            if hueso.padre.is_none() {
+                if let Some(centro) = cabeza {
+                    corazones.push(CorazonDibujo {
+                        id: hueso.id,
+                        centro,
+                        seleccionado: Some(hueso.id) == self.hueso_sel,
+                        hover: false,
+                    });
+                }
+            } else if hueso.largo > 1e-4
+                && let Some(centro) = cola
+            {
+                puntas.push(PuntaDibujo {
+                    id: hueso.id,
+                    centro,
+                    hover: false,
+                });
+            }
+        }
+
+        let mas_cercano = |pos: egui::Pos2, centros: &[egui::Pos2], radio: f32| {
+            centros
+                .iter()
+                .enumerate()
+                .filter(|(_, centro)| (pos - **centro).length() <= radio)
+                .min_by(|(_, a), (_, b)| (pos - **a).length().total_cmp(&(pos - **b).length()))
+                .map(|(i, _)| i)
+        };
+        let centros_corazon: Vec<_> = corazones.iter().map(|c| c.centro).collect();
+        let centros_punta: Vec<_> = puntas.iter().map(|p| p.centro).collect();
+        let hover_corazon = puntero.and_then(|p| mas_cercano(p, &centros_corazon, 16.0));
+        let hover_punta = puntero.and_then(|p| mas_cercano(p, &centros_punta, 12.0));
+        if let Some(i) = hover_corazon {
+            corazones[i].hover = true;
+        }
+        if let Some(i) = hover_punta {
+            puntas[i].hover = true;
+        }
+
+        // Clic derecho: empezar o terminar un hueso.
+        if respuesta.clicked_by(egui::PointerButton::Secondary)
+            && let Some(pos) = puntero
+        {
+            if proyecto.rig.huesos.is_empty() {
+                // Sin rig todavía: el primer clic derecho crea el corazón.
+                if let Some(punto) = a_escena(pos, [0.0; 3]) {
+                    let id = proyecto.rig.nuevo_id();
+                    proyecto.rig.huesos.push(HuesoData {
+                        id,
+                        nombre: "Corazón".into(),
+                        padre: None,
+                        elemento: None,
+                        posicion: punto,
+                        rotacion: [0.0; 3],
+                        largo: 0.0,
+                    });
+                    self.hueso_sel = Some(id);
+                    self.aviso_rig.clear();
+                }
+            } else if let Some(creando) = self.creando {
+                let origen = proyecto
+                    .rig
+                    .huesos
+                    .iter()
+                    .position(|h| h.id == creando.padre)
+                    .and_then(|i| segmentos.get(i))
+                    .map(|s| {
+                        if creando.desde_cola {
+                            [s[3], s[4], s[5]]
+                        } else {
+                            [s[0], s[1], s[2]]
+                        }
+                    });
+                if let Some(origen) = origen
+                    && let Some(destino) = a_escena(pos, origen)
+                {
+                    let nombre = nombre_nuevo_hueso(&proyecto.rig);
+                    match hueso_entre(&proyecto.rig, creando.padre, origen, destino, nombre) {
+                        Some(mut nuevo) => {
+                            nuevo.id = proyecto.rig.nuevo_id();
+                            let id = nuevo.id;
+                            proyecto.rig.huesos.push(nuevo);
+                            self.hueso_sel = Some(id);
+                            self.creando = None;
+                            self.aviso_rig.clear();
+                        }
+                        None => {
+                            self.aviso_rig = "El destino está demasiado cerca del origen.".into();
+                        }
+                    }
+                }
+            } else if let Some(i) = hover_corazon {
+                self.creando = Some(CreandoHueso {
+                    padre: corazones[i].id,
+                    desde_cola: false,
+                });
+                self.hueso_sel = Some(corazones[i].id);
+                self.aviso_rig.clear();
+            } else if let Some(i) = hover_punta {
+                self.creando = Some(CreandoHueso {
+                    padre: puntas[i].id,
+                    desde_cola: true,
+                });
+                self.hueso_sel = Some(puntas[i].id);
+                self.aviso_rig.clear();
+            } else {
+                self.aviso_rig = "Haz clic derecho en el corazón o en la punta de un hueso.".into();
+            }
+        }
+
+        // Arrastrar el corazón: se mueve sobre el plano de la cámara y todos
+        // los huesos cuelgan de él.
+        if respuesta.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = puntero
+            && let Some(i) = hover_corazon
+        {
+            let id = corazones[i].id;
+            if let Some(hueso) = proyecto.rig.hueso(id) {
+                let plano = hueso.posicion;
+                let offset = a_escena(pos, plano)
+                    .map(|p| [plano[0] - p[0], plano[1] - p[1], plano[2] - p[2]])
+                    .unwrap_or([0.0; 3]);
+                self.arrastrando_corazon = Some(ArrastreCorazon {
+                    hueso: id,
+                    plano,
+                    offset,
+                });
+                self.hueso_sel = Some(id);
+            }
+        }
+        if respuesta.dragged_by(egui::PointerButton::Primary)
+            && let Some(arrastre) = self.arrastrando_corazon
+            && let Some(pos) = puntero
+            && let Some(escena) = a_escena(pos, arrastre.plano)
+            && let Some(hueso) = proyecto.rig.hueso_mut(arrastre.hueso)
+        {
+            hueso.posicion = [
+                escena[0] + arrastre.offset[0],
+                escena[1] + arrastre.offset[1],
+                escena[2] + arrastre.offset[2],
+            ];
+        }
+        if respuesta.drag_stopped_by(egui::PointerButton::Primary) {
+            self.arrastrando_corazon = None;
+        }
+
+        // Pista visual del ratón según lo que haya debajo.
+        if self.arrastrando_corazon.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if self.creando.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if hover_corazon.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        } else if hover_punta.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
+        // Clic izquierdo: seleccionar el hueso más cercano.
+        if respuesta.clicked_by(egui::PointerButton::Primary)
+            && let Some(pos) = puntero
+            && let Some(id) = huesos_pantalla
+                .iter()
+                .map(|(id, [a, b])| (*id, distancia_a_segmento(pos, *a, *b)))
+                .filter(|(_, d)| *d <= 12.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        {
+            self.hueso_sel = Some(id);
+        }
+
+        // Preparar el dibujo: el hueso elegido va aparte y la línea
+        // provisional muestra adónde irá el hueso nuevo.
+        for (i, hueso) in proyecto.rig.huesos.iter().enumerate() {
+            let Some(segmento) = segmentos.get(i) else {
+                continue;
+            };
+            if Some(hueso.id) == self.hueso_sel {
+                dibujo.segmento_sel.push(*segmento);
+            } else {
+                dibujo.segmentos.push(*segmento);
+            }
+        }
+        dibujo.corazones = corazones;
+        dibujo.puntas = puntas;
+
+        if let Some(creando) = self.creando
+            && let Some(puntero) = puntero
+            && let Some(i) = proyecto
+                .rig
+                .huesos
+                .iter()
+                .position(|h| h.id == creando.padre)
+            && let Some(s) = segmentos.get(i)
+        {
+            let origen = if creando.desde_cola {
+                [s[3], s[4], s[5]]
+            } else {
+                [s[0], s[1], s[2]]
+            };
+            if let Some(origen_pantalla) = a_pantalla(origen) {
+                dibujo.preview = Some([origen_pantalla, puntero]);
+            }
+        }
+
+        dibujo
     }
 
     /// Sección Rig del editor. Mantiene la selección fuera del préstamo
     /// mutable del proyecto.
     fn ui_rig(&mut self, ui: &mut egui::Ui) {
         let mut seleccion = self.hueso_sel;
+        let mut creando = self.creando;
+        let aviso = self.aviso_rig.clone();
         if let Some(proyecto) = self.proyecto.as_mut() {
-            Self::ui_rig_proyecto(ui, proyecto, &mut seleccion);
+            Self::ui_rig_proyecto(ui, proyecto, &mut seleccion, &mut creando, &aviso);
         }
         self.hueso_sel = seleccion;
+        self.creando = creando;
     }
 
-    /// Contenido de la sección Rig: crear el esqueleto automático a partir de
-    /// los grupos/formas y editar el hueso seleccionado.
+    /// Contenido de la sección Rig: crear el esqueleto, elegir el hueso y
+    /// editar sus datos.
     ///
     /// Es una función aparte para poder prestar `proyecto` como mutable sin
     /// pelearse con el resto de campos de `AnimadorApp`.
@@ -230,6 +598,8 @@ impl AnimadorApp {
         ui: &mut egui::Ui,
         proyecto: &mut ProjectData,
         seleccion: &mut Option<IdHueso>,
+        creando: &mut Option<CreandoHueso>,
+        aviso: &str,
     ) {
         ui.add_space(10.0);
         subencabezado(ui, "Rig");
@@ -237,26 +607,74 @@ impl AnimadorApp {
         if proyecto.rig.huesos.is_empty() {
             ui.label(
                 egui::RichText::new(
-                    "Todavía no hay huesos. Se crea uno por grupo y otro por cada forma suelta.",
+                    "Todavía no hay huesos. Crea un corazón para empezar de cero o un rig \
+                     automático con un hueso por grupo.",
                 )
                 .small()
                 .color(simplified_ui::TEXTO_SUAVE),
             );
-            if boton_primario(ui, "Crear rig automático").clicked() {
-                proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
-                *seleccion = proyecto.rig.huesos.first().map(|h| h.id);
-            }
+            ui.horizontal_wrapped(|ui| {
+                if boton_primario(ui, "Crear corazón").clicked() {
+                    let id = proyecto.rig.nuevo_id();
+                    proyecto.rig.huesos.push(HuesoData {
+                        id,
+                        nombre: "Corazón".into(),
+                        padre: None,
+                        elemento: None,
+                        posicion: [0.0; 3],
+                        rotacion: [0.0; 3],
+                        largo: 0.0,
+                    });
+                    *seleccion = Some(id);
+                }
+                if ui.button("Crear rig automático").clicked() {
+                    proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
+                    *seleccion = proyecto.rig.huesos.first().map(|h| h.id);
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "El corazón es la raíz: al moverlo se mueve todo el esqueleto, también \
+                     los huesos que cuelgan de otros huesos.",
+                )
+                .small()
+                .color(simplified_ui::TEXTO_SUAVE),
+            );
             return;
         }
 
         ui.label(format!("Huesos: {}", proyecto.rig.huesos.len()));
+        ui.label(
+            egui::RichText::new(
+                "Clic derecho en el corazón (o en la punta de un hueso) y luego clic derecho \
+                 en el destino. Arrastra el corazón para mover todo el esqueleto.",
+            )
+            .small()
+            .color(simplified_ui::TEXTO_SUAVE),
+        );
+        if creando.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Haz clic derecho en el destino…")
+                        .small()
+                        .color(simplified_ui::ACENTO),
+                );
+                if ui.button("Cancelar").clicked() {
+                    *creando = None;
+                }
+            });
+        }
+        if !aviso.is_empty() {
+            ui.colored_label(simplified_ui::AVISO, aviso);
+        }
 
         // La lista se copia para poder seleccionar y después editar sin
         // mantener dos préstamos del mismo proyecto a la vez.
         let huesos = proyecto.rig.huesos.clone();
         for hueso in &huesos {
             let sangria = "    ".repeat(proyecto.rig.profundidad(hueso.id));
-            let texto = format!("{sangria}{}", hueso.nombre);
+            let icono = if hueso.padre.is_none() { "♥ " } else { "" };
+            let texto = format!("{sangria}{icono}{}", hueso.nombre);
             if ui
                 .selectable_label(*seleccion == Some(hueso.id), texto)
                 .clicked()
@@ -272,20 +690,30 @@ impl AnimadorApp {
             return;
         };
 
-        // Texto que describe qué pieza mueve el hueso (se calcula antes del
-        // préstamo mutable del hueso).
-        let elemento = proyecto.rig.hueso(id).and_then(|h| h.elemento);
-        let etiqueta = match elemento {
-            Some(id) => {
-                if let Some(grupo) = proyecto.grupos.iter().find(|g| g.id == id) {
-                    format!("Mueve el grupo «{}»", grupo.nombre)
-                } else if let Some(forma) = proyecto.formas.iter().find(|f| f.id == id) {
-                    format!("Mueve la forma «{}»", forma.nombre)
-                } else {
-                    format!("Mueve el elemento {id} (ya no existe)")
+        // Estos datos se calculan antes del préstamo mutable del hueso.
+        let Some(actual) = proyecto.rig.hueso(id) else {
+            return;
+        };
+        let es_raiz = actual.padre.is_none();
+        let padre_nombre = actual
+            .padre
+            .and_then(|padre| proyecto.rig.hueso(padre))
+            .map(|padre| padre.nombre.clone());
+        let etiqueta = if es_raiz {
+            "Corazón (raíz): mueve todo el esqueleto.".to_string()
+        } else {
+            match actual.elemento {
+                Some(elemento) => {
+                    if let Some(grupo) = proyecto.grupos.iter().find(|g| g.id == elemento) {
+                        format!("Mueve el grupo «{}»", grupo.nombre)
+                    } else if let Some(forma) = proyecto.formas.iter().find(|f| f.id == elemento) {
+                        format!("Mueve la forma «{}»", forma.nombre)
+                    } else {
+                        format!("Mueve el elemento {elemento} (ya no existe)")
+                    }
                 }
+                None => "Hueso estructural: todavía no mueve ninguna pieza.".to_string(),
             }
-            None => "Raíz: mueve todo el esqueleto".to_string(),
         };
 
         let Some(hueso) = proyecto.rig.hueso_mut(id) else {
@@ -298,6 +726,13 @@ impl AnimadorApp {
                 .small()
                 .color(simplified_ui::TEXTO_SUAVE),
         );
+        if let Some(nombre) = padre_nombre {
+            ui.label(
+                egui::RichText::new(format!("Padre: {nombre}"))
+                    .small()
+                    .color(simplified_ui::TEXTO_SUAVE),
+            );
+        }
 
         ui.horizontal(|ui| {
             ui.label("Nombre:");
@@ -339,15 +774,17 @@ impl AnimadorApp {
             }
         });
 
-        ui.horizontal(|ui| {
-            ui.label("Largo:");
-            ui.add(
-                egui::DragValue::new(&mut hueso.largo)
-                    .speed(0.01)
-                    .range(0.01..=100.0)
-                    .fixed_decimals(2),
-            );
-        });
+        if hueso.padre.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Largo:");
+                ui.add(
+                    egui::DragValue::new(&mut hueso.largo)
+                        .speed(0.01)
+                        .range(0.01..=100.0)
+                        .fixed_decimals(2),
+                );
+            });
+        }
     }
 
     /// Panel flotante con la sección Proyecto. Es el sitio donde irán
@@ -426,31 +863,77 @@ impl AnimadorApp {
     }
 }
 
+/// Nombre libre para un hueso nuevo.
+fn nombre_nuevo_hueso(rig: &RigData) -> String {
+    let mut n = rig.siguiente_id.max(1);
+    loop {
+        let nombre = format!("Hueso {n}");
+        if !rig.huesos.iter().any(|h| h.nombre == nombre) {
+            return nombre;
+        }
+        n += 1;
+    }
+}
+
+/// Distancia de un punto de pantalla al segmento `a`-`b`.
+fn distancia_a_segmento(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let largo2 = ab.length_sq();
+    if largo2 <= 1e-6 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / largo2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// Dibuja encima del visor el corazón, las puntas y la línea provisional.
+fn pintar_rig(ui: &egui::Ui, dibujo: &DibujoRig) {
+    let painter = ui.painter();
+    let naranja = egui::Color32::from_rgb(250, 140, 31);
+    let naranja_oscuro = egui::Color32::from_rgb(120, 60, 10);
+    let cian = simplified_ui::ACENTO;
+
+    if let Some([origen, destino]) = dibujo.preview {
+        painter.line_segment([origen, destino], egui::Stroke::new(2.0_f32, cian));
+        painter.circle_stroke(origen, 6.0, egui::Stroke::new(2.0_f32, cian));
+        painter.circle_filled(destino, 4.0, cian);
+    }
+
+    for punta in &dibujo.puntas {
+        let radio = if punta.hover { 6.0 } else { 3.5 };
+        painter.circle_filled(punta.centro, radio, naranja);
+        painter.circle_stroke(
+            punta.centro,
+            radio,
+            egui::Stroke::new(1.0_f32, naranja_oscuro),
+        );
+    }
+
+    for corazon in &dibujo.corazones {
+        let radio = if corazon.hover { 11.0 } else { 8.0 };
+        let color = if corazon.seleccionado { cian } else { naranja };
+        let c = corazon.centro;
+        let rombo = vec![
+            c + egui::vec2(0.0, -radio),
+            c + egui::vec2(radio, 0.0),
+            c + egui::vec2(0.0, radio),
+            c + egui::vec2(-radio, 0.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            rombo,
+            color,
+            egui::Stroke::new(1.5_f32, naranja_oscuro),
+        ));
+        painter.circle_filled(c, 2.0, naranja_oscuro);
+        if corazon.seleccionado {
+            painter.circle_stroke(c, radio + 4.0, egui::Stroke::new(2.0_f32, cian));
+        }
+    }
+}
+
 impl eframe::App for AnimadorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sincronizar_visor();
-
-        // Segmentos del esqueleto en coordenadas del mundo. El hueso
-        // seleccionado se dibuja en otro color para localizarlo.
-        let (segmentos, segmento_sel) = match &self.proyecto {
-            Some(proyecto) if !proyecto.rig.huesos.is_empty() => {
-                let todos = segmentos_rig(&proyecto.rig);
-                let mut normales = Vec::new();
-                let mut elegido = Vec::new();
-                for (i, hueso) in proyecto.rig.huesos.iter().enumerate() {
-                    let Some(segmento) = todos.get(i) else {
-                        continue;
-                    };
-                    if Some(hueso.id) == self.hueso_sel {
-                        elegido.push(*segmento);
-                    } else {
-                        normales.push(*segmento);
-                    }
-                }
-                (normales, elegido)
-            }
-            _ => (Vec::new(), Vec::new()),
-        };
 
         // Visor 3D a pantalla completa, detrás del editor flotante.
         egui::CentralPanel::default()
@@ -458,14 +941,17 @@ impl eframe::App for AnimadorApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let respuesta = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                self.procesar_camara(ctx, &respuesta);
+                self.procesar_camara(ctx, rect, &respuesta);
+                // Aquí se lee el ratón y se actualiza el rig: corazón,
+                // selección y creación de huesos.
+                let dibujo = self.procesar_rig(ctx, rect, &respuesta);
 
                 if let Some(visor) = &self.visor {
                     let visor = visor.clone();
                     let camara = self.camara;
                     let raiz = self.raiz;
-                    let segmentos = segmentos.clone();
-                    let segmento_sel = segmento_sel.clone();
+                    let segmentos = dibujo.segmentos.clone();
+                    let segmento_sel = dibujo.segmento_sel.clone();
                     ui.painter().add(egui::PaintCallback {
                         rect,
                         callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -506,6 +992,9 @@ impl eframe::App for AnimadorApp {
                     });
                 }
 
+                // Corazones, puntas y línea provisional encima del 3D.
+                pintar_rig(ui, &dibujo);
+
                 if let Some(error) = &self.error_visor {
                     ui.colored_label(simplified_ui::PELIGRO, format!("Visor 3D: {error}"));
                 }
@@ -525,12 +1014,13 @@ impl eframe::App for AnimadorApp {
         egui::Area::new(egui::Id::new("ayuda_camara"))
             .fixed_pos(egui::pos2(
                 12.0,
-                (ctx.screen_rect().bottom() - 34.0).max(12.0),
+                (ctx.screen_rect().bottom() - 52.0).max(12.0),
             ))
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Arrastra para girar · clic derecho para desplazar · rueda para acercar",
+                        "Arrastra para girar · clic derecho arrastra para desplazar · rueda para acercar\n\
+                         Clic derecho en el corazón y luego en el destino: crea un hueso · arrastra el corazón: mueve todo",
                     )
                     .color(egui::Color32::from_rgb(48, 58, 74)),
                 );
@@ -600,4 +1090,34 @@ fn main() {
         }),
     )
     .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_nombre_nuevo_no_se_repite() {
+        let mut rig = RigData::default();
+        rig.huesos.push(HuesoData {
+            id: 1,
+            nombre: "Hueso 1".into(),
+            ..Default::default()
+        });
+        rig.siguiente_id = 1;
+        assert_eq!(nombre_nuevo_hueso(&rig), "Hueso 2");
+        rig.siguiente_id = 5;
+        assert_eq!(nombre_nuevo_hueso(&rig), "Hueso 5");
+    }
+
+    #[test]
+    fn la_distancia_al_segmento_usa_el_punto_mas_cercano() {
+        let a = egui::pos2(0.0, 0.0);
+        let b = egui::pos2(10.0, 0.0);
+        assert!((distancia_a_segmento(egui::pos2(5.0, 3.0), a, b) - 3.0).abs() < 1e-4);
+        // Fuera del segmento se mide al extremo.
+        assert!((distancia_a_segmento(egui::pos2(-4.0, 0.0), a, b) - 4.0).abs() < 1e-4);
+        // Un segmento de longitud cero es un punto.
+        assert!((distancia_a_segmento(egui::pos2(3.0, 4.0), a, a) - 5.0).abs() < 1e-4);
+    }
 }

@@ -18,7 +18,7 @@ use glow::HasContext;
 use nalgebra::{
     Matrix3, Matrix4, Perspective3, Point3, Translation3, UnitQuaternion, Vector3, Vector4,
 };
-use simplified_core::{FormaData, FormaTipo, GrupoData, IdHueso, RigData, mallas_forma};
+use simplified_core::{FormaData, FormaTipo, GrupoData, HuesoData, IdHueso, RigData, mallas_forma};
 use simplified_geometry::MallaDatos;
 use simplified_materials::{
     CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, EJES_FRAGMENT_SRC, EJES_VERTEX_SRC, PBR_FRAGMENT_SRC,
@@ -1086,42 +1086,153 @@ fn separar_para_dibujo(
 /// de un hueso son relativas a su padre, así que mover la raíz mueve todo el
 /// esqueleto.
 pub fn segmentos_rig(rig: &RigData) -> Vec<[f32; 6]> {
-    fn mundo(
-        rig: &RigData,
-        id: IdHueso,
-        cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
-        en_curso: &mut HashSet<IdHueso>,
-    ) -> Matrix4<f32> {
-        if let Some(m) = cache.get(&id) {
-            return *m;
-        }
-        let Some(hueso) = rig.hueso(id) else {
-            return Matrix4::identity();
-        };
-        // Un padre repetido (ciclo) se trata como raíz para no colgarse.
-        if !en_curso.insert(id) {
-            return Matrix4::identity();
-        }
-        let base = match hueso.padre {
-            Some(padre) if padre != id => mundo(rig, padre, cache, en_curso),
-            _ => Matrix4::identity(),
-        };
-        let local = matriz_de_transformacion(hueso.posicion, hueso.rotacion, [1.0, 1.0, 1.0]);
-        let resultado = base * local;
-        en_curso.remove(&id);
-        cache.insert(id, resultado);
-        resultado
-    }
-
     let mut cache = std::collections::HashMap::new();
     let mut segmentos = Vec::with_capacity(rig.huesos.len());
     for hueso in &rig.huesos {
-        let m = mundo(rig, hueso.id, &mut cache, &mut HashSet::new());
+        let m = matriz_mundo(rig, hueso.id, &mut cache, &mut HashSet::new());
         let cabeza = m.transform_point(&Point3::origin());
         let cola = m.transform_point(&Point3::new(0.0, hueso.largo.max(0.0), 0.0));
         segmentos.push([cabeza.x, cabeza.y, cabeza.z, cola.x, cola.y, cola.z]);
     }
     segmentos
+}
+
+/// Matriz de un hueso en el espacio de escena (sin aplicar `RaizEscena`).
+///
+/// Un padre repetido o inexistente se trata como raíz para no colgarse.
+fn matriz_mundo(
+    rig: &RigData,
+    id: IdHueso,
+    cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
+    en_curso: &mut HashSet<IdHueso>,
+) -> Matrix4<f32> {
+    if let Some(m) = cache.get(&id) {
+        return *m;
+    }
+    let Some(hueso) = rig.hueso(id) else {
+        return Matrix4::identity();
+    };
+    if !en_curso.insert(id) {
+        return Matrix4::identity();
+    }
+    let base = match hueso.padre {
+        Some(padre) if padre != id => matriz_mundo(rig, padre, cache, en_curso),
+        _ => Matrix4::identity(),
+    };
+    let local = matriz_de_transformacion(hueso.posicion, hueso.rotacion, [1.0; 3]);
+    let resultado = base * local;
+    en_curso.remove(&id);
+    cache.insert(id, resultado);
+    resultado
+}
+
+/// Crea los datos de un hueso que va de `desde` a `hasta`, colgando de `padre`.
+///
+/// Los dos puntos están en el espacio de escena. La posición y la rotación
+/// salen relativas al padre, así que el hueso se mueve con él. `id` queda a 0:
+/// quien lo inserte debe pedir uno nuevo a `RigData::nuevo_id`.
+pub fn hueso_entre(
+    rig: &RigData,
+    padre: IdHueso,
+    desde: [f32; 3],
+    hasta: [f32; 3],
+    nombre: String,
+) -> Option<HuesoData> {
+    rig.hueso(padre)?;
+    let desde = Point3::new(desde[0], desde[1], desde[2]);
+    let hasta = Point3::new(hasta[0], hasta[1], hasta[2]);
+    let largo = (hasta - desde).norm();
+    if largo < 1e-5 {
+        return None;
+    }
+    let matriz_padre = matriz_mundo(
+        rig,
+        padre,
+        &mut std::collections::HashMap::new(),
+        &mut HashSet::new(),
+    );
+    let inversa = matriz_padre.try_inverse()?;
+    let local_desde = inversa.transform_point(&desde);
+    let local_hasta = inversa.transform_point(&hasta);
+    let direccion = (local_hasta - local_desde).normalize();
+    let rotacion = UnitQuaternion::rotation_between(&Vector3::y(), &direccion)?.euler_angles();
+    Some(HuesoData {
+        id: 0,
+        nombre,
+        padre: Some(padre),
+        elemento: None,
+        posicion: [local_desde.x, local_desde.y, local_desde.z],
+        rotacion: [rotacion.0, rotacion.1, rotacion.2],
+        largo,
+    })
+}
+
+/// Proyecta un punto del espacio de escena a coordenadas normalizadas (-1..1).
+///
+/// Devuelve `None` si el punto queda detrás de la cámara o fuera del volumen
+/// visible. La app convierte el resultado a píxeles o puntos de egui.
+pub fn proyectar_ndc(
+    camara: &CamaraOrbital,
+    aspecto: f32,
+    raiz: &RaizEscena,
+    punto: [f32; 3],
+) -> Option<[f32; 2]> {
+    let mvp = camara.proyeccion(aspecto) * camara.vista() * raiz.matriz();
+    let clip = mvp * Vector4::new(punto[0], punto[1], punto[2], 1.0);
+    if clip.w <= 1e-6 {
+        return None;
+    }
+    let z = clip.z / clip.w;
+    if !(-1.0..=1.0).contains(&z) {
+        return None;
+    }
+    let ndc = [clip.x / clip.w, clip.y / clip.w];
+    if ndc[0].is_finite() && ndc[1].is_finite() {
+        Some(ndc)
+    } else {
+        None
+    }
+}
+
+/// Punto del espacio de escena bajo `ndc`, sobre el plano que pasa por
+/// `punto_plano` y mira de frente a la cámara.
+///
+/// Sirve para crear huesos y arrastrar el corazón «en la pantalla»: lo que se
+/// mueve el ratón es lo que se mueve el punto, sin cambiar de profundidad.
+pub fn punto_en_plano_camara(
+    camara: &CamaraOrbital,
+    aspecto: f32,
+    raiz: &RaizEscena,
+    ndc: [f32; 2],
+    punto_plano: [f32; 3],
+) -> Option<[f32; 3]> {
+    let mvp = camara.proyeccion(aspecto) * camara.vista() * raiz.matriz();
+    let inversa = mvp.try_inverse()?;
+    let desproyectar = |x: f32, y: f32, z: f32| -> Option<Point3<f32>> {
+        let v = inversa * Vector4::new(x, y, z, 1.0);
+        if v.w.abs() < 1e-9 {
+            return None;
+        }
+        Some(Point3::new(v.x / v.w, v.y / v.w, v.z / v.w))
+    };
+    let cerca = desproyectar(ndc[0], ndc[1], -1.0)?;
+    let lejos = desproyectar(ndc[0], ndc[1], 1.0)?;
+    let direccion = (lejos - cerca).normalize();
+    // La dirección de la vista en el espacio de escena es la normal del plano.
+    let centro_cerca = desproyectar(0.0, 0.0, -1.0)?;
+    let centro_lejos = desproyectar(0.0, 0.0, 1.0)?;
+    let normal = (centro_lejos - centro_cerca).normalize();
+    let plano = Point3::new(punto_plano[0], punto_plano[1], punto_plano[2]);
+    let denominador = normal.dot(&direccion);
+    if denominador.abs() < 1e-6 {
+        return None;
+    }
+    let t = normal.dot(&(plano - cerca)) / denominador;
+    if !t.is_finite() || t <= 0.0 {
+        return None;
+    }
+    let p = cerca + direccion * t;
+    Some([p.x, p.y, p.z])
 }
 
 fn matriz_de_transformacion(
@@ -1314,5 +1425,97 @@ mod tests {
         // Rotar 90° sobre Y convierte +X en -Z (y la escala 2 duplica).
         assert!((x.x - 1.0).abs() < 1e-5);
         assert!((x.z - (3.0 - 2.0)).abs() < 1e-5);
+    }
+
+    fn corazon_de_prueba() -> RigData {
+        use simplified_core::HuesoData;
+        RigData {
+            huesos: vec![HuesoData {
+                id: 1,
+                nombre: "Corazón".into(),
+                padre: None,
+                elemento: None,
+                posicion: [0.0; 3],
+                rotacion: [0.0; 3],
+                largo: 0.0,
+            }],
+            siguiente_id: 2,
+        }
+    }
+
+    #[test]
+    fn el_hueso_creado_entre_dos_puntos_llega_al_destino() {
+        let mut rig = corazon_de_prueba();
+        let mut hueso = hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], "Hueso 1".into())
+            .expect("el hueso debería crearse");
+        hueso.id = rig.nuevo_id();
+        rig.huesos.push(hueso);
+
+        let s = segmentos_rig(&rig);
+        assert!((s[1][3] - 0.0).abs() < 1e-5);
+        assert!((s[1][4] - 2.0).abs() < 1e-5);
+        assert!((s[1][5] - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mover_el_corazon_mueve_hijos_y_nietos() {
+        let mut rig = corazon_de_prueba();
+
+        let mut hijo =
+            hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], "Hijo".into()).expect("hijo");
+        hijo.id = rig.nuevo_id();
+        let hijo_id = hijo.id;
+        rig.huesos.push(hijo);
+
+        let mut nieto = hueso_entre(
+            &rig,
+            hijo_id,
+            [0.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            "Nieto".into(),
+        )
+        .expect("nieto");
+        nieto.id = rig.nuevo_id();
+        rig.huesos.push(nieto);
+
+        rig.huesos[0].posicion = [10.0, 0.0, 0.0];
+        let s = segmentos_rig(&rig);
+
+        // El hijo empieza donde estaba el corazón y conserva su forma.
+        assert!((s[1][0] - 10.0).abs() < 1e-4);
+        assert!((s[1][3] - 10.0).abs() < 1e-4);
+        assert!((s[1][4] - 2.0).abs() < 1e-4);
+        // El nieto también se desplaza con el corazón.
+        assert!((s[2][0] - 10.0).abs() < 1e-4);
+        assert!((s[2][3] - 12.0).abs() < 1e-4);
+        assert!((s[2][4] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn el_centro_de_la_pantalla_es_el_objetivo_de_la_camara() {
+        let camara = CamaraOrbital::default();
+        let raiz = RaizEscena::default();
+        let aspecto = 16.0 / 9.0;
+        let ndc = proyectar_ndc(&camara, aspecto, &raiz, [0.0, 0.0, 0.0]).expect("proyectar");
+        assert!(ndc[0].abs() < 1e-3);
+        assert!(ndc[1].abs() < 1e-3);
+
+        let punto = punto_en_plano_camara(&camara, aspecto, &raiz, [0.0, 0.0], [0.0, 0.0, 0.0])
+            .expect("plano");
+        assert!(punto[0].abs() < 1e-3);
+        assert!(punto[1].abs() < 1e-3);
+        assert!(punto[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn proyectar_y_desproyectar_el_mismo_punto_da_lo_mismo() {
+        let camara = CamaraOrbital::default();
+        let raiz = RaizEscena::default();
+        let aspecto = 16.0 / 9.0;
+        let ndc = [0.3, -0.2];
+        let punto = punto_en_plano_camara(&camara, aspecto, &raiz, ndc, [0.0; 3]).expect("punto");
+        let vuelta = proyectar_ndc(&camara, aspecto, &raiz, punto).expect("proyectar");
+        assert!((vuelta[0] - ndc[0]).abs() < 1e-3);
+        assert!((vuelta[1] - ndc[1]).abs() < 1e-3);
     }
 }

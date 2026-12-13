@@ -53,10 +53,20 @@ cargo run -p simplified-animator --release
 El ejecutable queda en `target/release/simplified-animator` (o
 `simplified-animator.exe` en Windows).
 
-En el animador, abre un `.glb` y pulsa **Crear rig automático** dentro de la
-sección **Rig**. Se crea una raíz y un hueso por cada grupo (o por cada forma
-suelta). Haz clic en un hueso de la lista para seleccionarlo y cambiar su
-nombre, posición, rotación o largo.
+En el animador, abre un `.glb` y usa la sección **Rig**:
+
+- **Crear corazón**: crea la raíz del esqueleto. También puedes hacer clic
+  derecho en el visor con el rig vacío.
+- **Crear un hueso**: clic derecho en el corazón (o en la punta de otro hueso)
+  y otro clic derecho en el destino. El hueso nuevo cuelga de donde hiciste el
+  primer clic y llega hasta el segundo punto.
+- **Mover todo**: arrastra el corazón con el botón izquierdo. Todos los huesos
+  cuelgan de él, también los que cuelgan de otros huesos.
+- **Seleccionar**: clic izquierdo sobre un hueso (o en la lista) y edita su
+  nombre, posición, rotación o largo en el editor.
+
+También puedes pulsar **Crear rig automático** para obtener una raíz y un
+hueso por cada grupo (o por cada forma suelta).
 
 ## Plataformas
 
