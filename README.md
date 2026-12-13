@@ -60,10 +60,16 @@ En el animador, abre un `.glb` y usa la sección **Rig**:
 - **Crear un hueso**: clic derecho en el corazón (o en la punta de otro hueso)
   y otro clic derecho en el destino. El hueso nuevo cuelga de donde hiciste el
   primer clic y llega hasta el segundo punto.
-- **Mover todo**: arrastra el corazón con el botón izquierdo. Todos los huesos
-  cuelgan de él, también los que cuelgan de otros huesos.
+- **Mover huesos**: arrastra cualquier hueso con el botón izquierdo. Se mueve
+  el hueso y sus hijos, y el padre se queda quieto. Arrastrar el corazón mueve
+  todo el esqueleto, también los huesos que cuelgan de otros huesos.
 - **Seleccionar**: clic izquierdo sobre un hueso (o en la lista) y edita su
   nombre, posición, rotación o largo en el editor.
+- **Borrar**: selecciona un hueso y pulsa **Borrar hueso**. Sus hijos pasan al
+  padre. El corazón con hijos no se borra, para no dejar ramas sin raíz.
+- **Panel desplazable**: la ventana del editor tiene barra de desplazamiento,
+  así que siempre puedes llegar a los campos de abajo aunque la ventana sea
+  pequeña.
 
 También puedes pulsar **Crear rig automático** para obtener una raíz y un
 hueso por cada grupo (o por cada forma suelta).

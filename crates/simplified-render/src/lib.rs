@@ -1167,6 +1167,55 @@ pub fn hueso_entre(
     })
 }
 
+/// Devuelve la cabeza de un hueso en coordenadas de escena.
+pub fn cabeza_hueso(rig: &RigData, id: IdHueso) -> Option<[f32; 3]> {
+    rig.hueso(id)?;
+    let m = matriz_mundo(
+        rig,
+        id,
+        &mut std::collections::HashMap::new(),
+        &mut HashSet::new(),
+    );
+    let p = m.transform_point(&Point3::origin());
+    Some([p.x, p.y, p.z])
+}
+
+/// Mueve la cabeza del hueso `id` al punto `destino` del espacio de escena.
+///
+/// La posición se guarda relativa al padre, así que el hueso y sus hijos se
+/// mueven juntos y el padre se queda quieto. Devuelve `false` si el hueso no
+/// existe o si su padre no se puede invertir.
+pub fn mover_hueso(rig: &mut RigData, id: IdHueso, destino: [f32; 3]) -> bool {
+    let Some(hueso) = rig.hueso(id) else {
+        return false;
+    };
+    let inversa = match hueso.padre {
+        Some(padre) if padre != id => {
+            let m = matriz_mundo(
+                rig,
+                padre,
+                &mut std::collections::HashMap::new(),
+                &mut HashSet::new(),
+            );
+            match m.try_inverse() {
+                Some(inversa) => inversa,
+                None => return false,
+            }
+        }
+        _ => Matrix4::identity(),
+    };
+    let local = inversa.transform_point(&Point3::new(destino[0], destino[1], destino[2]));
+    if !local.x.is_finite() || !local.y.is_finite() || !local.z.is_finite() {
+        return false;
+    }
+    if let Some(hueso) = rig.hueso_mut(id) {
+        hueso.posicion = [local.x, local.y, local.z];
+        true
+    } else {
+        false
+    }
+}
+
 /// Proyecta un punto del espacio de escena a coordenadas normalizadas (-1..1).
 ///
 /// Devuelve `None` si el punto queda detrás de la cámara o fuera del volumen
@@ -1489,6 +1538,28 @@ mod tests {
         assert!((s[2][0] - 10.0).abs() < 1e-4);
         assert!((s[2][3] - 12.0).abs() < 1e-4);
         assert!((s[2][4] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mover_un_hijo_a_un_punto_del_mundo_deja_al_padre_quieto() {
+        let mut rig = corazon_de_prueba();
+        let mut hijo =
+            hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], "Hijo".into()).expect("hijo");
+        hijo.id = rig.nuevo_id();
+        let hijo_id = hijo.id;
+        rig.huesos.push(hijo);
+
+        assert!(mover_hueso(&mut rig, hijo_id, [1.0, 1.0, 0.0]));
+
+        let s = segmentos_rig(&rig);
+        // El corazón no se ha movido…
+        assert!(s[0][0].abs() < 1e-5);
+        assert!(s[0][1].abs() < 1e-5);
+        assert!(s[0][2].abs() < 1e-5);
+        // …y el hijo empieza en el punto indicado.
+        assert!((s[1][0] - 1.0).abs() < 1e-4);
+        assert!((s[1][1] - 1.0).abs() < 1e-4);
+        assert!((s[1][2] - 0.0).abs() < 1e-4);
     }
 
     #[test]
