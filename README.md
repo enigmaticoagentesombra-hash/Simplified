@@ -79,6 +79,26 @@ En el animador, abre un `.glb` y usa la sección **Rig**:
 También puedes pulsar **Crear rig automático** para obtener una raíz y un
 hueso por cada grupo (o por cada forma suelta).
 
+## Modelo humanoide de prueba
+
+En `ejemplos/` hay un humanoide lowpoly listo para probar el rig:
+
+- **`ejemplos/humanoide.glb`**: el modelo con un esqueleto de **16 huesos** ya
+  montado (corazón en la cadera, tronco, cuello, cabeza, brazos y piernas).
+- **`ejemplos/humanoide_sin_rig.glb`**: el mismo modelo sin esqueleto, para
+  crear los huesos a mano o con **Crear rig automático**.
+
+![Vista previa del humanoide](ejemplos/humanoide.png)
+
+Para regenerarlos (por ejemplo, después de cambiar medidas):
+
+```bash
+cargo run --offline --example humanoide -p simplified-animator
+```
+
+Los dos archivos se abren igual que cualquier otro proyecto: **Abrir…** y
+navega hasta `ejemplos/`.
+
 ## Plataformas
 
 - **Linux:** es la plataforma donde se ha probado a fondo (X11).
