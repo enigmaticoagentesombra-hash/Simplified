@@ -1126,6 +1126,16 @@ fn matriz_mundo(
     resultado
 }
 
+/// Rotación mínima que lleva el eje Y local a `direccion` (unitaria).
+///
+/// Si la dirección es exactamente la opuesta (-Y), cualquier giro de 180°
+/// sirve; se elige uno sobre X para que arrastrar la punta nunca falle.
+fn rotacion_desde_y(direccion: &Vector3<f32>) -> UnitQuaternion<f32> {
+    UnitQuaternion::rotation_between(&Vector3::y(), direccion).unwrap_or_else(|| {
+        UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f32::consts::PI)
+    })
+}
+
 /// Crea los datos de un hueso que va de `desde` a `hasta`, colgando de `padre`.
 ///
 /// Los dos puntos están en el espacio de escena. La posición y la rotación
@@ -1155,7 +1165,7 @@ pub fn hueso_entre(
     let local_desde = inversa.transform_point(&desde);
     let local_hasta = inversa.transform_point(&hasta);
     let direccion = (local_hasta - local_desde).normalize();
-    let rotacion = UnitQuaternion::rotation_between(&Vector3::y(), &direccion)?.euler_angles();
+    let rotacion = rotacion_desde_y(&direccion).euler_angles();
     Some(HuesoData {
         id: 0,
         nombre,
@@ -1210,6 +1220,66 @@ pub fn mover_hueso(rig: &mut RigData, id: IdHueso, destino: [f32; 3]) -> bool {
     }
     if let Some(hueso) = rig.hueso_mut(id) {
         hueso.posicion = [local.x, local.y, local.z];
+        true
+    } else {
+        false
+    }
+}
+
+/// Devuelve la cola de un hueso en coordenadas de escena.
+pub fn cola_hueso(rig: &RigData, id: IdHueso) -> Option<[f32; 3]> {
+    let hueso = rig.hueso(id)?;
+    let m = matriz_mundo(
+        rig,
+        id,
+        &mut std::collections::HashMap::new(),
+        &mut HashSet::new(),
+    );
+    let p = m.transform_point(&Point3::new(0.0, hueso.largo.max(0.0), 0.0));
+    Some([p.x, p.y, p.z])
+}
+
+/// Orienta el hueso `id` para que su cola llegue al punto `destino` del
+/// espacio de escena.
+///
+/// La cabeza no se mueve. La nueva rotación y el nuevo largo se guardan
+/// respecto al padre, así que los hijos giran con el hueso. Devuelve `false`
+/// si el hueso no existe, si el destino coincide con la cabeza o si el padre
+/// no se puede invertir.
+pub fn orientar_hueso(rig: &mut RigData, id: IdHueso, destino: [f32; 3]) -> bool {
+    let Some(hueso) = rig.hueso(id) else {
+        return false;
+    };
+    let posicion = hueso.posicion;
+    let inversa = match hueso.padre {
+        Some(padre) if padre != id => {
+            let m = matriz_mundo(
+                rig,
+                padre,
+                &mut std::collections::HashMap::new(),
+                &mut HashSet::new(),
+            );
+            match m.try_inverse() {
+                Some(inversa) => inversa,
+                None => return false,
+            }
+        }
+        _ => Matrix4::identity(),
+    };
+    let local = inversa.transform_point(&Point3::new(destino[0], destino[1], destino[2]));
+    let direccion = Vector3::new(
+        local.x - posicion[0],
+        local.y - posicion[1],
+        local.z - posicion[2],
+    );
+    let largo = direccion.norm();
+    if !largo.is_finite() || largo < 1e-4 {
+        return false;
+    }
+    let rotacion = rotacion_desde_y(&direccion.normalize()).euler_angles();
+    if let Some(hueso) = rig.hueso_mut(id) {
+        hueso.rotacion = [rotacion.0, rotacion.1, rotacion.2];
+        hueso.largo = largo;
         true
     } else {
         false
@@ -1560,6 +1630,61 @@ mod tests {
         assert!((s[1][0] - 1.0).abs() < 1e-4);
         assert!((s[1][1] - 1.0).abs() < 1e-4);
         assert!((s[1][2] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orientar_el_hueso_lleva_la_cola_al_destino() {
+        let mut rig = corazon_de_prueba();
+        let mut hijo =
+            hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], "Hijo".into()).expect("hijo");
+        hijo.id = rig.nuevo_id();
+        let hijo_id = hijo.id;
+        rig.huesos.push(hijo);
+
+        assert!(orientar_hueso(&mut rig, hijo_id, [2.0, 0.0, 0.0]));
+
+        let s = segmentos_rig(&rig);
+        // La cabeza sigue en el origen y la cola llega al destino.
+        assert!(s[1][0].abs() < 1e-4);
+        assert!(s[1][1].abs() < 1e-4);
+        assert!((s[1][3] - 2.0).abs() < 1e-4);
+        assert!((s[1][4] - 0.0).abs() < 1e-4);
+        assert!((s[1][5] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orientar_un_hueso_hijo_respeta_la_rotacion_del_padre() {
+        let mut rig = corazon_de_prueba();
+        // El corazón gira 90° sobre Z: su +Y local pasa a apuntar a -X.
+        rig.huesos[0].rotacion = [0.0, 0.0, std::f32::consts::FRAC_PI_2];
+        let mut hijo =
+            hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], "Hijo".into()).expect("hijo");
+        hijo.id = rig.nuevo_id();
+        let hijo_id = hijo.id;
+        rig.huesos.push(hijo);
+
+        assert!(orientar_hueso(&mut rig, hijo_id, [-3.0, 0.0, 0.0]));
+
+        let s = segmentos_rig(&rig);
+        assert!((s[1][3] + 3.0).abs() < 1e-4);
+        assert!((s[1][4] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orientar_un_hueso_hacia_abajo_tambien_funciona() {
+        let mut rig = corazon_de_prueba();
+        let mut hijo =
+            hueso_entre(&rig, 1, [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], "Hijo".into()).expect("hijo");
+        hijo.id = rig.nuevo_id();
+        let hijo_id = hijo.id;
+        rig.huesos.push(hijo);
+
+        assert!(orientar_hueso(&mut rig, hijo_id, [0.0, -2.0, 0.0]));
+
+        let s = segmentos_rig(&rig);
+        assert!((s[1][3] - 0.0).abs() < 1e-4);
+        assert!((s[1][4] + 2.0).abs() < 1e-4);
+        assert!((s[1][5] - 0.0).abs() < 1e-4);
     }
 
     #[test]

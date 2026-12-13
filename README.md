@@ -63,8 +63,13 @@ En el animador, abre un `.glb` y usa la sección **Rig**:
 - **Mover huesos**: arrastra cualquier hueso con el botón izquierdo. Se mueve
   el hueso y sus hijos, y el padre se queda quieto. Arrastrar el corazón mueve
   todo el esqueleto, también los huesos que cuelgan de otros huesos.
+- **Girar y estirar**: arrastra el punto de la **punta** de un hueso. La cabeza
+  se queda fija, el hueso gira, cambia de largo y sus hijos lo acompañan.
 - **Seleccionar**: clic izquierdo sobre un hueso (o en la lista) y edita su
-  nombre, posición, rotación o largo en el editor.
+  nombre, posición, rotación o largo en el editor. En **Posición en el mundo**
+  puedes escribir coordenadas exactas (X, Y, Z) y usar **Al origen**.
+- **Deshacer/rehacer**: botones en el editor o `Ctrl+Z` / `Ctrl+Mayús+Z`
+  (`Cmd` en macOS). Al abrir otro proyecto el historial empieza de cero.
 - **Borrar**: selecciona un hueso y pulsa **Borrar hueso**. Sus hijos pasan al
   padre. El corazón con hijos no se borra, para no dejar ramas sin raíz.
 - **Panel desplazable**: la ventana del editor tiene barra de desplazamiento,

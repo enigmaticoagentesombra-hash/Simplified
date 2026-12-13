@@ -1,9 +1,10 @@
 //! Simplified Animator — el futuro editor de huesos y animaciones.
 //!
-//! Esta primera versión es un «esqueleto que camina»: ya abre la ventana, el
-//! visor 3D y el editor flotante, y sabe abrir un proyecto `.glb` del
-//! modelador y exportar una copia. Todavía no tiene huesos ni claves; esas
-//! piezas se irán añadiendo por hitos.
+//! Abre los proyectos `.glb` del modelador, muestra la escena en el visor
+//! compartido y permite crear y editar un rig rígido: corazón, huesos,
+//! puntas, coordenadas y deshacer/rehacer. Las claves de animación y la línea
+//! de tiempo llegarán en los siguientes hitos; el rig todavía no deforma la
+//! malla, solo se dibuja.
 //!
 //! El visor, el tema y el diálogo de archivos son compartidos:
 //! - `simplified-render`: cámara y dibujo 3D.
@@ -13,8 +14,8 @@
 use simplified_core::{HuesoData, IdHueso, RigData};
 use simplified_io::{ProjectData, exportar_glb, importar_glb};
 use simplified_render::{
-    CamaraOrbital, Escena, RaizEscena, Renderer, cabeza_hueso, hueso_entre, mover_hueso,
-    proyectar_ndc, punto_en_plano_camara, segmentos_rig,
+    CamaraOrbital, Escena, RaizEscena, Renderer, cabeza_hueso, cola_hueso, hueso_entre,
+    mover_hueso, orientar_hueso, proyectar_ndc, punto_en_plano_camara, segmentos_rig,
 };
 use simplified_ui::{
     AccionDialogo, DialogoArchivo, ModoDialogo, TextosDialogo, boton_primario, configurar_estilo,
@@ -23,15 +24,91 @@ use simplified_ui::{
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Parte de un hueso que se está arrastrando.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParteHueso {
+    /// La cabeza: mueve el hueso y sus hijos.
+    Cabeza,
+    /// La cola: gira el hueso, cambia su largo y arrastra a sus hijos.
+    Cola,
+}
+
 /// Arrastre de un hueso (o del corazón) con el botón izquierdo.
 ///
-/// `plano` es el punto fijo del plano de cámara (la cabeza del hueso al
+/// `plano` es el punto fijo del plano de cámara (la cabeza o la cola al
 /// empezar) y `offset` evita que el hueso salte al píxel exacto del ratón.
 #[derive(Clone, Copy, Debug)]
 struct ArrastreHueso {
     hueso: IdHueso,
+    parte: ParteHueso,
     plano: [f32; 3],
     offset: [f32; 3],
+}
+
+/// Historial de deshacer/rehacer del rig.
+///
+/// Guarda copias del esqueleto, no del proyecto entero: los huesos son
+/// pequeños y así deshacer no toca las formas ni la textura.
+#[derive(Default)]
+struct HistorialRig {
+    deshacer: Vec<RigData>,
+    rehacer: Vec<RigData>,
+}
+
+impl HistorialRig {
+    /// Cuántos pasos se guardan como máximo.
+    const LIMITE: usize = 100;
+
+    fn limpiar(&mut self) {
+        self.deshacer.clear();
+        self.rehacer.clear();
+    }
+
+    /// Guarda una copia antes de un cambio. Si es idéntica a la última, no
+    /// duplica el paso (por ejemplo, al enfocar un campo sin editarlo).
+    fn registrar(&mut self, rig: &RigData) {
+        if self.deshacer.last() == Some(rig) {
+            return;
+        }
+        self.deshacer.push(rig.clone());
+        if self.deshacer.len() > Self::LIMITE {
+            self.deshacer.remove(0);
+        }
+        // Cualquier cambio nuevo invalida los pasos que había para rehacer.
+        self.rehacer.clear();
+    }
+
+    fn deshacer(&mut self, rig: &mut RigData) -> bool {
+        // Saltar copias idénticas al estado actual (enfocar un campo sin
+        // cambiarlo también deja una; no debe gastar un paso de deshacer).
+        while let Some(anterior) = self.deshacer.pop() {
+            if &anterior == rig {
+                continue;
+            }
+            self.rehacer.push(std::mem::replace(rig, anterior));
+            return true;
+        }
+        false
+    }
+
+    fn rehacer(&mut self, rig: &mut RigData) -> bool {
+        while let Some(siguiente) = self.rehacer.pop() {
+            if &siguiente == rig {
+                continue;
+            }
+            self.deshacer.push(std::mem::replace(rig, siguiente));
+            return true;
+        }
+        false
+    }
+
+    fn puede_deshacer(&self) -> bool {
+        !self.deshacer.is_empty()
+    }
+
+    fn puede_rehacer(&self) -> bool {
+        !self.rehacer.is_empty()
+    }
 }
 
 /// Primer punto de un hueso que se está creando con dos clics derechos.
@@ -72,8 +149,8 @@ struct DibujoRig {
     preview: Option<[egui::Pos2; 2]>,
 }
 
-/// Estado de la aplicación. Es pequeño a propósito: el animador todavía no
-/// modifica el proyecto, solo lo abre, lo muestra y exporta una copia.
+/// Estado de la aplicación: el proyecto abierto, la cámara, el visor y el
+/// estado de edición del rig (selección, arrastre, historial).
 struct AnimadorApp {
     proyecto: Option<ProjectData>,
     proyecto_path: Option<PathBuf>,
@@ -90,6 +167,8 @@ struct AnimadorApp {
     hueso_sel: Option<IdHueso>,
     /// Hueso que se está arrastrando en el visor (el corazón es uno más).
     arrastrando_hueso: Option<ArrastreHueso>,
+    /// Pasos para deshacer y rehacer los cambios del rig.
+    historial: HistorialRig,
     /// Esperando el segundo clic derecho para crear un hueso.
     creando: Option<CreandoHueso>,
     /// Aviso breve de la sección Rig (por ejemplo, si el clic no cayó en un
@@ -116,6 +195,7 @@ impl Default for AnimadorApp {
             editor_visible: true,
             hueso_sel: None,
             arrastrando_hueso: None,
+            historial: HistorialRig::default(),
             creando: None,
             aviso_rig: String::new(),
             reconstruir: true,
@@ -180,6 +260,7 @@ impl AnimadorApp {
                     self.arrastrando_hueso = None;
                     self.creando = None;
                     self.aviso_rig.clear();
+                    self.historial.limpiar();
                     self.proyecto = Some(proyecto);
                     self.proyecto_path = Some(ruta.clone());
                     self.mensaje = if migrado {
@@ -377,16 +458,17 @@ impl AnimadorApp {
             if let (Some(cabeza), Some(cola)) = (cabeza, cola) {
                 huesos_pantalla.push((hueso.id, [cabeza, cola]));
             }
-            if hueso.padre.is_none() {
-                if let Some(centro) = cabeza {
-                    corazones.push(CorazonDibujo {
-                        id: hueso.id,
-                        centro,
-                        seleccionado: Some(hueso.id) == self.hueso_sel,
-                        hover: false,
-                    });
-                }
-            } else if hueso.largo > 1e-4
+            if hueso.padre.is_none()
+                && let Some(centro) = cabeza
+            {
+                corazones.push(CorazonDibujo {
+                    id: hueso.id,
+                    centro,
+                    seleccionado: Some(hueso.id) == self.hueso_sel,
+                    hover: false,
+                });
+            }
+            if hueso.largo > 1e-4
                 && let Some(centro) = cola
             {
                 puntas.push(PuntaDibujo {
@@ -423,6 +505,7 @@ impl AnimadorApp {
             if proyecto.rig.huesos.is_empty() {
                 // Sin rig todavía: el primer clic derecho crea el corazón.
                 if let Some(punto) = a_escena(pos, [0.0; 3]) {
+                    self.historial.registrar(&proyecto.rig);
                     let id = proyecto.rig.nuevo_id();
                     proyecto.rig.huesos.push(HuesoData {
                         id,
@@ -456,6 +539,7 @@ impl AnimadorApp {
                     let nombre = nombre_nuevo_hueso(&proyecto.rig);
                     match hueso_entre(&proyecto.rig, creando.padre, origen, destino, nombre) {
                         Some(mut nuevo) => {
+                            self.historial.registrar(&proyecto.rig);
                             nuevo.id = proyecto.rig.nuevo_id();
                             let id = nuevo.id;
                             proyecto.rig.huesos.push(nuevo);
@@ -487,50 +571,65 @@ impl AnimadorApp {
             }
         }
 
-        // Hueso que hay justo debajo del ratón, para arrastrarlo o seleccionarlo.
-        let hueso_bajo_el_raton = |pos: egui::Pos2| -> Option<IdHueso> {
+        // Qué parte de qué hueso hay justo debajo del ratón. La punta manda
+        // sobre el cuerpo para poder girar el hueso con precisión.
+        let hueso_bajo_el_raton = |pos: egui::Pos2| -> Option<(IdHueso, ParteHueso)> {
+            if let Some(i) = mas_cercano(pos, &centros_punta, 14.0) {
+                return Some((puntas[i].id, ParteHueso::Cola));
+            }
             if let Some(i) = mas_cercano(pos, &centros_corazon, 16.0) {
-                return Some(corazones[i].id);
+                return Some((corazones[i].id, ParteHueso::Cabeza));
             }
             huesos_pantalla
                 .iter()
                 .map(|(id, [a, b])| (*id, distancia_a_segmento(pos, *a, *b)))
                 .filter(|(_, d)| *d <= 12.0)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(id, _)| id)
+                .map(|(id, _)| (id, ParteHueso::Cabeza))
         };
 
-        // Arrastrar un hueso (el corazón incluido): se mueve su cabeza sobre
-        // el plano de la cámara y los hijos lo siguen.
+        // Arrastrar un hueso (el corazón incluido): la cabeza lo traslada y
+        // la punta lo gira y cambia su largo. Los hijos siguen al hueso.
         if respuesta.drag_started_by(egui::PointerButton::Primary)
             && let Some(pos) = puntero
-            && let Some(id) = hueso_bajo_el_raton(pos)
-            && let Some(plano) = cabeza_hueso(&proyecto.rig, id)
+            && let Some((id, parte)) = hueso_bajo_el_raton(pos)
         {
-            let offset = a_escena(pos, plano)
-                .map(|p| [plano[0] - p[0], plano[1] - p[1], plano[2] - p[2]])
-                .unwrap_or([0.0; 3]);
-            self.arrastrando_hueso = Some(ArrastreHueso {
-                hueso: id,
-                plano,
-                offset,
-            });
-            self.hueso_sel = Some(id);
+            let plano = match parte {
+                ParteHueso::Cabeza => cabeza_hueso(&proyecto.rig, id),
+                ParteHueso::Cola => cola_hueso(&proyecto.rig, id),
+            };
+            if let Some(plano) = plano {
+                let offset = a_escena(pos, plano)
+                    .map(|p| [plano[0] - p[0], plano[1] - p[1], plano[2] - p[2]])
+                    .unwrap_or([0.0; 3]);
+                self.historial.registrar(&proyecto.rig);
+                self.arrastrando_hueso = Some(ArrastreHueso {
+                    hueso: id,
+                    parte,
+                    plano,
+                    offset,
+                });
+                self.hueso_sel = Some(id);
+            }
         }
         if respuesta.dragged_by(egui::PointerButton::Primary)
             && let Some(arrastre) = self.arrastrando_hueso
             && let Some(pos) = puntero
             && let Some(escena) = a_escena(pos, arrastre.plano)
         {
-            mover_hueso(
-                &mut proyecto.rig,
-                arrastre.hueso,
-                [
-                    escena[0] + arrastre.offset[0],
-                    escena[1] + arrastre.offset[1],
-                    escena[2] + arrastre.offset[2],
-                ],
-            );
+            let destino = [
+                escena[0] + arrastre.offset[0],
+                escena[1] + arrastre.offset[1],
+                escena[2] + arrastre.offset[2],
+            ];
+            match arrastre.parte {
+                ParteHueso::Cabeza => {
+                    mover_hueso(&mut proyecto.rig, arrastre.hueso, destino);
+                }
+                ParteHueso::Cola => {
+                    orientar_hueso(&mut proyecto.rig, arrastre.hueso, destino);
+                }
+            }
         }
         if respuesta.drag_stopped_by(egui::PointerButton::Primary) {
             self.arrastrando_hueso = None;
@@ -594,6 +693,32 @@ impl AnimadorApp {
         dibujo
     }
 
+    /// Aplica el último paso de deshacer, si hay.
+    fn deshacer(&mut self) {
+        let Some(proyecto) = self.proyecto.as_mut() else {
+            return;
+        };
+        if self.historial.deshacer(&mut proyecto.rig) {
+            self.hueso_sel = proyecto.rig.huesos.first().map(|h| h.id);
+            self.arrastrando_hueso = None;
+            self.creando = None;
+            self.aviso_rig.clear();
+        }
+    }
+
+    /// Vuelve a aplicar el último paso deshecho, si hay.
+    fn rehacer(&mut self) {
+        let Some(proyecto) = self.proyecto.as_mut() else {
+            return;
+        };
+        if self.historial.rehacer(&mut proyecto.rig) {
+            self.hueso_sel = proyecto.rig.huesos.first().map(|h| h.id);
+            self.arrastrando_hueso = None;
+            self.creando = None;
+            self.aviso_rig.clear();
+        }
+    }
+
     /// Sección Rig del editor. Mantiene la selección fuera del préstamo
     /// mutable del proyecto.
     fn ui_rig(&mut self, ui: &mut egui::Ui) {
@@ -601,7 +726,14 @@ impl AnimadorApp {
         let mut creando = self.creando;
         let aviso = self.aviso_rig.clone();
         if let Some(proyecto) = self.proyecto.as_mut() {
-            Self::ui_rig_proyecto(ui, proyecto, &mut seleccion, &mut creando, &aviso);
+            Self::ui_rig_proyecto(
+                ui,
+                proyecto,
+                &mut seleccion,
+                &mut creando,
+                &aviso,
+                &mut self.historial,
+            );
         }
         self.hueso_sel = seleccion;
         self.creando = creando;
@@ -618,6 +750,7 @@ impl AnimadorApp {
         seleccion: &mut Option<IdHueso>,
         creando: &mut Option<CreandoHueso>,
         aviso: &str,
+        historial: &mut HistorialRig,
     ) {
         ui.add_space(10.0);
         subencabezado(ui, "Rig");
@@ -633,6 +766,7 @@ impl AnimadorApp {
             );
             ui.horizontal_wrapped(|ui| {
                 if boton_primario(ui, "Crear corazón").clicked() {
+                    historial.registrar(&proyecto.rig);
                     let id = proyecto.rig.nuevo_id();
                     proyecto.rig.huesos.push(HuesoData {
                         id,
@@ -646,6 +780,7 @@ impl AnimadorApp {
                     *seleccion = Some(id);
                 }
                 if ui.button("Crear rig automático").clicked() {
+                    historial.registrar(&proyecto.rig);
                     proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
                     *seleccion = proyecto.rig.huesos.first().map(|h| h.id);
                 }
@@ -664,8 +799,9 @@ impl AnimadorApp {
         ui.label(format!("Huesos: {}", proyecto.rig.huesos.len()));
         ui.label(
             egui::RichText::new(
-                "Arrastra cualquier hueso para moverlo (el corazón mueve todo). Clic derecho \
-                 en el corazón o en una punta y luego en el destino: crea un hueso.",
+                "Arrastra el cuerpo de un hueso para moverlo y su punta para girarlo y \
+                 cambiar el largo (el corazón mueve todo). Clic derecho en el corazón o en una \
+                 punta y luego en el destino: crea un hueso.",
             )
             .small()
             .color(simplified_ui::TEXTO_SUAVE),
@@ -770,6 +906,7 @@ impl AnimadorApp {
             borrar
         };
         if borrar.clicked() {
+            historial.registrar(&proyecto.rig);
             // Los hijos pasan al padre del hueso borrado.
             for hueso in &mut proyecto.rig.huesos {
                 if hueso.padre == Some(id) {
@@ -783,60 +920,133 @@ impl AnimadorApp {
             return;
         }
 
-        let Some(hueso) = proyecto.rig.hueso_mut(id) else {
-            return;
-        };
+        // Posición en el mundo: escribir coordenadas exactas sin tener que
+        // pensar en el padre.
+        let mut mundo = cabeza_hueso(&proyecto.rig, id).unwrap_or([0.0; 3]);
+        let mut empieza_mundo = false;
+        let mut mueve_mundo = false;
+        let mut al_origen = false;
+        subencabezado(ui, "Posición en el mundo");
+        ui.horizontal_wrapped(|ui| {
+            for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
+                ui.label(*eje);
+                let respuesta = ui.add(
+                    egui::DragValue::new(&mut mundo[i])
+                        .speed(0.01)
+                        .fixed_decimals(3),
+                );
+                empieza_mundo |= respuesta.gained_focus() || respuesta.drag_started();
+                mueve_mundo |= respuesta.changed();
+            }
+            al_origen = ui
+                .small_button("Al origen")
+                .on_hover_text("Lleva la cabeza del hueso al origen del mundo")
+                .clicked();
+        });
+        if empieza_mundo || al_origen {
+            historial.registrar(&proyecto.rig);
+        }
+        if mueve_mundo || al_origen {
+            if al_origen {
+                mundo = [0.0; 3];
+            }
+            mover_hueso(&mut proyecto.rig, id, mundo);
+        }
+        if proyecto.rig.hueso(id).is_some_and(|h| h.largo > 1e-4)
+            && let Some(cola) = cola_hueso(&proyecto.rig, id)
+        {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Punta en el mundo: {:.3}, {:.3}, {:.3}",
+                    cola[0], cola[1], cola[2]
+                ))
+                .small()
+                .color(simplified_ui::TEXTO_SUAVE),
+            );
+        }
 
+        let mut enfoca_nombre = false;
         ui.horizontal(|ui| {
             ui.label("Nombre:");
-            ui.add(
+            let Some(hueso) = proyecto.rig.hueso_mut(id) else {
+                return;
+            };
+            let respuesta = ui.add(
                 egui::TextEdit::singleline(&mut hueso.nombre)
                     .desired_width(170.0)
                     .hint_text("Hueso"),
             );
+            enfoca_nombre = respuesta.gained_focus();
         });
+        if enfoca_nombre {
+            historial.registrar(&proyecto.rig);
+        }
 
+        let mut enfoca_posicion = false;
         subencabezado(ui, "Posición (respecto al padre)");
         ui.horizontal_wrapped(|ui| {
             for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
                 ui.label(*eje);
-                ui.add(
+                let Some(hueso) = proyecto.rig.hueso_mut(id) else {
+                    return;
+                };
+                let respuesta = ui.add(
                     egui::DragValue::new(&mut hueso.posicion[i])
                         .speed(0.01)
-                        .fixed_decimals(2),
+                        .fixed_decimals(3),
                 );
+                enfoca_posicion |= respuesta.gained_focus() || respuesta.drag_started();
             }
         });
+        if enfoca_posicion {
+            historial.registrar(&proyecto.rig);
+        }
 
+        let mut enfoca_rotacion = false;
         subencabezado(ui, "Rotación de reposo");
         ui.horizontal_wrapped(|ui| {
             for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
                 ui.label(*eje);
+                let Some(hueso) = proyecto.rig.hueso_mut(id) else {
+                    return;
+                };
                 let mut grados = hueso.rotacion[i].to_degrees();
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut grados)
-                            .speed(0.5)
-                            .suffix("°")
-                            .fixed_decimals(1),
-                    )
-                    .changed()
+                let respuesta = ui.add(
+                    egui::DragValue::new(&mut grados)
+                        .speed(0.5)
+                        .suffix("°")
+                        .fixed_decimals(2),
+                );
+                enfoca_rotacion |= respuesta.gained_focus() || respuesta.drag_started();
+                if respuesta.changed()
+                    && let Some(hueso) = proyecto.rig.hueso_mut(id)
                 {
                     hueso.rotacion[i] = grados.to_radians();
                 }
             }
         });
+        if enfoca_rotacion {
+            historial.registrar(&proyecto.rig);
+        }
 
-        if hueso.padre.is_some() {
+        if proyecto.rig.hueso(id).is_some_and(|h| h.padre.is_some()) {
+            let mut enfoca_largo = false;
             ui.horizontal(|ui| {
                 ui.label("Largo:");
-                ui.add(
+                let Some(hueso) = proyecto.rig.hueso_mut(id) else {
+                    return;
+                };
+                let respuesta = ui.add(
                     egui::DragValue::new(&mut hueso.largo)
                         .speed(0.01)
                         .range(0.01..=100.0)
-                        .fixed_decimals(2),
+                        .fixed_decimals(3),
                 );
+                enfoca_largo = respuesta.gained_focus() || respuesta.drag_started();
             });
+            if enfoca_largo {
+                historial.registrar(&proyecto.rig);
+            }
         }
     }
 
@@ -844,6 +1054,8 @@ impl AnimadorApp {
     /// apareciendo Rig y Animación en los siguientes hitos.
     fn ui_editor(&mut self, ctx: &egui::Context) {
         let mut abierto = self.editor_visible;
+        let mut accion_deshacer = false;
+        let mut accion_rehacer = false;
         egui::Window::new("Editor")
             .id(egui::Id::new("editor_flotante"))
             .open(&mut abierto)
@@ -907,6 +1119,29 @@ impl AnimadorApp {
                             }
                         });
 
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.historial.puede_deshacer(),
+                                    egui::Button::new("Deshacer"),
+                                )
+                                .on_hover_text("Deshacer el último cambio del rig (Ctrl+Z)")
+                                .clicked()
+                            {
+                                accion_deshacer = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.historial.puede_rehacer(),
+                                    egui::Button::new("Rehacer"),
+                                )
+                                .on_hover_text("Volver a aplicar el cambio deshecho (Ctrl+Mayús+Z)")
+                                .clicked()
+                            {
+                                accion_rehacer = true;
+                            }
+                        });
+
                         self.ui_rig(ui);
 
                         if !self.mensaje.is_empty() {
@@ -921,6 +1156,12 @@ impl AnimadorApp {
                     });
             });
         self.editor_visible = abierto;
+        if accion_deshacer {
+            self.deshacer();
+        }
+        if accion_rehacer {
+            self.rehacer();
+        }
     }
 }
 
@@ -1007,6 +1248,29 @@ impl eframe::App for AnimadorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sincronizar_visor();
 
+        // Deshacer/rehacer con teclado. Se ignora si un campo de texto tiene
+        // el foco, para no pisar el deshacer propio de TextEdit.
+        if !ctx.wants_keyboard_input() {
+            let rehacer_z = ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers {
+                        shift: true,
+                        ..egui::Modifiers::COMMAND
+                    },
+                    egui::Key::Z,
+                )
+            });
+            let deshacer_z = !rehacer_z
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+            let rehacer_y =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y));
+            if rehacer_z || rehacer_y {
+                self.rehacer();
+            } else if deshacer_z {
+                self.deshacer();
+            }
+        }
+
         // Visor 3D a pantalla completa, detrás del editor flotante.
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -1070,7 +1334,7 @@ impl eframe::App for AnimadorApp {
                 ui.label(
                     egui::RichText::new(
                         "Arrastra para girar · clic derecho arrastra para desplazar · rueda para acercar\n\
-                         Arrastra un hueso para moverlo (el corazón mueve todo) · clic derecho en el corazón y luego en el destino: crea un hueso",
+                         Arrastra un hueso para moverlo · arrastra su punta para girarlo · clic derecho en el corazón y luego en el destino: crea un hueso",
                     )
                     .color(egui::Color32::from_rgb(48, 58, 74)),
                 );
@@ -1169,5 +1433,83 @@ mod tests {
         assert!((distancia_a_segmento(egui::pos2(-4.0, 0.0), a, b) - 4.0).abs() < 1e-4);
         // Un segmento de longitud cero es un punto.
         assert!((distancia_a_segmento(egui::pos2(3.0, 4.0), a, a) - 5.0).abs() < 1e-4);
+    }
+
+    fn rig_de_prueba() -> RigData {
+        RigData {
+            huesos: vec![HuesoData {
+                id: 1,
+                nombre: "Corazón".into(),
+                ..Default::default()
+            }],
+            siguiente_id: 2,
+        }
+    }
+
+    #[test]
+    fn el_historial_deshace_y_rehace_los_cambios() {
+        let original = rig_de_prueba();
+        let mut rig = original.clone();
+        let mut historial = HistorialRig::default();
+
+        historial.registrar(&rig);
+        rig.huesos[0].posicion = [1.0, 2.0, 3.0];
+        assert_eq!(rig.huesos[0].posicion, [1.0, 2.0, 3.0]);
+
+        assert!(historial.deshacer(&mut rig));
+        assert_eq!(rig, original);
+        assert!(!historial.puede_deshacer());
+
+        assert!(historial.rehacer(&mut rig));
+        assert_eq!(rig.huesos[0].posicion, [1.0, 2.0, 3.0]);
+        assert!(!historial.puede_rehacer());
+    }
+
+    #[test]
+    fn un_cambio_nuevo_borra_la_lista_de_rehacer() {
+        let mut rig = rig_de_prueba();
+        let mut historial = HistorialRig::default();
+
+        historial.registrar(&rig);
+        rig.huesos[0].posicion = [1.0, 0.0, 0.0];
+        assert!(historial.deshacer(&mut rig));
+        assert!(historial.puede_rehacer());
+
+        // Editar después de deshacer invalida el «rehacer» antiguo.
+        historial.registrar(&rig);
+        rig.huesos[0].posicion = [5.0, 0.0, 0.0];
+        assert!(!historial.puede_rehacer());
+    }
+
+    #[test]
+    fn deshacer_salta_los_pasos_sin_cambios() {
+        let original = rig_de_prueba();
+        let mut rig = original.clone();
+        let mut historial = HistorialRig::default();
+
+        historial.registrar(&rig);
+        rig.huesos[0].posicion = [1.0, 0.0, 0.0];
+        // Como si el usuario enfocara otro campo sin cambiar nada.
+        historial.registrar(&rig);
+
+        assert!(historial.deshacer(&mut rig));
+        assert_eq!(rig, original);
+    }
+
+    #[test]
+    fn registrar_el_mismo_estado_dos_veces_no_duplica_el_paso() {
+        let original = rig_de_prueba();
+        let mut rig = original.clone();
+        let mut historial = HistorialRig::default();
+        historial.registrar(&rig);
+        historial.registrar(&rig);
+
+        rig.huesos[0].posicion = [1.0, 0.0, 0.0];
+        historial.registrar(&rig);
+
+        assert!(historial.deshacer(&mut rig));
+        assert_eq!(rig, original);
+        // Solo existía un paso distinto del estado actual.
+        assert!(!historial.deshacer(&mut rig));
     }
 }
