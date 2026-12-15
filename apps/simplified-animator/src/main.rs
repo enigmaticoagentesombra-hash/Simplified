@@ -2,9 +2,9 @@
 //!
 //! Abre los proyectos `.glb` del modelador, muestra la escena en el visor
 //! compartido y permite crear y editar un rig rígido: corazón, huesos,
-//! puntas, coordenadas y deshacer/rehacer. Las claves de animación y la línea
-//! de tiempo llegarán en los siguientes hitos; el rig todavía no deforma la
-//! malla, solo se dibuja.
+//! puntas, coordenadas y deshacer/rehacer. Los huesos mueven las piezas que
+//! controlan de forma rígida (cada forma o grupo se mueve entero). Las claves
+//! de animación y la línea de tiempo llegarán en los siguientes hitos.
 //!
 //! El visor, el tema y el diálogo de archivos son compartidos:
 //! - `simplified-render`: cámara y dibujo 3D.
@@ -15,7 +15,8 @@ use simplified_core::{HuesoData, IdHueso, RigData};
 use simplified_io::{ProjectData, exportar_glb, importar_glb};
 use simplified_render::{
     CamaraOrbital, Escena, RaizEscena, Renderer, cabeza_hueso, cola_hueso, hueso_entre,
-    mover_hueso, orientar_hueso, proyectar_ndc, punto_en_plano_camara, segmentos_rig,
+    mover_hueso, orientar_hueso, proyectar_ndc, punto_en_plano_camara, reposo_desde_actual,
+    segmentos_rig,
 };
 use simplified_ui::{
     AccionDialogo, DialogoArchivo, ModoDialogo, TextosDialogo, boton_primario, configurar_estilo,
@@ -314,12 +315,14 @@ impl AnimadorApp {
                     grupos: &proyecto.grupos,
                     tex_size: proyecto.tex_size,
                     activa: proyecto.forma_activa,
+                    rig: Some(&proyecto.rig),
                 },
                 None => Escena {
                     formas: &[],
                     grupos: &[],
                     tex_size: 8,
                     activa: 0,
+                    rig: None,
                 },
             };
             match visor.lock() {
@@ -516,6 +519,8 @@ impl AnimadorApp {
                         rotacion: [0.0; 3],
                         largo: 0.0,
                     });
+                    // El hueso nuevo nace sin deformar: su reposo es su pose.
+                    asegurar_reposo_nuevo(&mut proyecto.rig, id);
                     self.hueso_sel = Some(id);
                     self.aviso_rig.clear();
                 }
@@ -543,6 +548,7 @@ impl AnimadorApp {
                             nuevo.id = proyecto.rig.nuevo_id();
                             let id = nuevo.id;
                             proyecto.rig.huesos.push(nuevo);
+                            asegurar_reposo_nuevo(&mut proyecto.rig, id);
                             self.hueso_sel = Some(id);
                             self.creando = None;
                             self.aviso_rig.clear();
@@ -777,6 +783,7 @@ impl AnimadorApp {
                         rotacion: [0.0; 3],
                         largo: 0.0,
                     });
+                    asegurar_reposo_nuevo(&mut proyecto.rig, id);
                     *seleccion = Some(id);
                 }
                 if ui.button("Crear rig automático").clicked() {
@@ -806,6 +813,17 @@ impl AnimadorApp {
             .small()
             .color(simplified_ui::TEXTO_SUAVE),
         );
+        // La malla se deforma con la diferencia entre la pose actual y la de
+        // reposo. Volver al reposo deja el modelo como se guardó.
+        let pose_movida = proyecto.rig.pose_distinta_del_reposo();
+        if ui
+            .add_enabled(pose_movida, egui::Button::new("Volver al reposo"))
+            .on_hover_text("Devuelve los huesos a su pose de reposo y la malla a su forma original")
+            .clicked()
+        {
+            historial.registrar(&proyecto.rig);
+            proyecto.rig.volver_al_reposo();
+        }
         if creando.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -914,6 +932,7 @@ impl AnimadorApp {
                 }
             }
             proyecto.rig.huesos.retain(|h| h.id != id);
+            proyecto.rig.asegurar_reposo();
             *seleccion = padre_id
                 .filter(|padre| proyecto.rig.huesos.iter().any(|h| h.id == *padre))
                 .or_else(|| proyecto.rig.huesos.first().map(|h| h.id));
@@ -1003,7 +1022,7 @@ impl AnimadorApp {
         }
 
         let mut enfoca_rotacion = false;
-        subencabezado(ui, "Rotación de reposo");
+        subencabezado(ui, "Rotación (pose)");
         ui.horizontal_wrapped(|ui| {
             for (i, eje) in ["X", "Y", "Z"].iter().enumerate() {
                 ui.label(*eje);
@@ -1165,6 +1184,19 @@ impl AnimadorApp {
     }
 }
 
+/// Añade la entrada de reposo de un hueso recién creado sin moverlo.
+///
+/// Si el padre ya estaba posado, el reposo se recalcula contra el reposo del
+/// padre; así «Volver al reposo» deja el hueso nuevo donde se dibujó.
+fn asegurar_reposo_nuevo(rig: &mut RigData, id: IdHueso) {
+    rig.asegurar_reposo();
+    if let Some(actual) = reposo_desde_actual(rig, id)
+        && let Some(entrada) = rig.reposo.iter_mut().find(|r| r.id == id)
+    {
+        *entrada = actual;
+    }
+}
+
 /// Nombre libre para un hueso nuevo.
 fn nombre_nuevo_hueso(rig: &RigData) -> String {
     let mut n = rig.siguiente_id.max(1);
@@ -1246,8 +1278,6 @@ fn pintar_rig(ui: &egui::Ui, dibujo: &DibujoRig) {
 
 impl eframe::App for AnimadorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.sincronizar_visor();
-
         // Deshacer/rehacer con teclado. Se ignora si un campo de texto tiene
         // el foco, para no pisar el deshacer propio de TextEdit.
         if !ctx.wants_keyboard_input() {
@@ -1334,7 +1364,7 @@ impl eframe::App for AnimadorApp {
                 ui.label(
                     egui::RichText::new(
                         "Arrastra para girar · clic derecho arrastra para desplazar · rueda para acercar\n\
-                         Arrastra un hueso para moverlo · arrastra su punta para girarlo · clic derecho en el corazón y luego en el destino: crea un hueso",
+                         Arrastra un hueso para moverlo y su pieza · arrastra su punta para girarlo · clic derecho en el corazón y luego en el destino: crea un hueso",
                     )
                     .color(egui::Color32::from_rgb(48, 58, 74)),
                 );
@@ -1360,6 +1390,10 @@ impl eframe::App for AnimadorApp {
 
         self.ui_editor(ctx);
         self.mostrar_dialogo(ctx);
+        // La escena se sube a la GPU al final del fotograma, cuando ya se ha
+        // aplicado el arrastre o el botón de este fotograma. Así la malla no
+        // va un fotograma por detrás del esqueleto.
+        self.sincronizar_visor();
         ctx.request_repaint();
     }
 
@@ -1443,6 +1477,7 @@ mod tests {
                 ..Default::default()
             }],
             siguiente_id: 2,
+            reposo: Vec::new(),
         }
     }
 

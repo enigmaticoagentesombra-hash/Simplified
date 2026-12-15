@@ -9,7 +9,8 @@ Dos programas en el mismo repositorio:
 - **Simplified Modeler** (`simplified`): modela y pinta las formas.
 - **Simplified Animator** (`simplified-animator`): abre esos proyectos, los
   muestra, crea un rig automático con un hueso por grupo o forma suelta y
-  permite editarlo. La animación con claves llegará en el siguiente hito.
+  permite editarlo. Cada hueso mueve su pieza de forma rígida. La animación
+  con claves llegará en el siguiente hito.
 
 Hecho en Rust con `egui`/`eframe` y OpenGL (`glow`).
 
@@ -65,6 +66,13 @@ En el animador, abre un `.glb` y usa la sección **Rig**:
   todo el esqueleto, también los huesos que cuelgan de otros huesos.
 - **Girar y estirar**: arrastra el punto de la **punta** de un hueso. La cabeza
   se queda fija, el hueso gira, cambia de largo y sus hijos lo acompañan.
+- **Mover la malla**: al mover un hueso, la pieza que controla se mueve entera
+  con él, sin deformarla (animación rígida). Un hueso de grupo mueve todas las
+  formas del grupo; un hueso de forma suelta mueve esa forma. Si el hueso es
+  estructural (creado a mano y sin pieza asignada), solo mueve a sus hijos.
+- **Volver al reposo**: el botón devuelve todos los huesos a su pose de
+  reposo y la malla a su forma original. Se puede deshacer como cualquier
+  cambio del rig.
 - **Seleccionar**: clic izquierdo sobre un hueso (o en la lista) y edita su
   nombre, posición, rotación o largo en el editor. En **Posición en el mundo**
   puedes escribir coordenadas exactas (X, Y, Z) y usar **Al origen**.

@@ -16,9 +16,13 @@
 
 use glow::HasContext;
 use nalgebra::{
-    Matrix3, Matrix4, Perspective3, Point3, Translation3, UnitQuaternion, Vector3, Vector4,
+    Matrix3, Matrix4, Perspective3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3,
+    Vector4,
 };
-use simplified_core::{FormaData, FormaTipo, GrupoData, HuesoData, IdHueso, RigData, mallas_forma};
+use simplified_core::{
+    FormaData, FormaTipo, GrupoData, HuesoData, IdElemento, IdHueso, ReposoHueso, RigData,
+    mallas_forma,
+};
 use simplified_geometry::MallaDatos;
 use simplified_materials::{
     CIELO_FRAGMENT_SRC, CIELO_VERTEX_SRC, EJES_FRAGMENT_SRC, EJES_VERTEX_SRC, PBR_FRAGMENT_SRC,
@@ -66,6 +70,10 @@ pub struct Escena<'a> {
     pub grupos: &'a [GrupoData],
     pub tex_size: usize,
     pub activa: usize,
+    /// Esqueleto que deforma las piezas de forma rígida. `None` dibuja las
+    /// formas tal y como están guardadas (pose de reposo), que es lo que
+    /// quiere el modelador.
+    pub rig: Option<&'a RigData>,
 }
 
 /// Cámara que gira alrededor de un punto fijo.
@@ -716,14 +724,12 @@ impl Renderer {
     fn actualizar_plan(&mut self, escena: Escena<'_>) {
         self.plan.clear();
         self.plan.reserve(escena.formas.len());
+        // La deformación rígida se calcula una vez por fotograma. Un rig
+        // normal tiene pocos huesos, así que sale más barato esto que
+        // guardar matrices entre fotogramas y acordarse de invalidarlas.
+        let deformaciones = escena.rig.map(deformaciones_rigidas).unwrap_or_default();
         for (i, forma) in escena.formas.iter().enumerate() {
-            let matriz_forma = matriz_de_transformacion(forma.posicion, forma.rotacion, [1.0; 3]);
-            let matriz_grupo = forma
-                .grupo
-                .and_then(|g| escena.grupos.get(g))
-                .map(|g| matriz_de_transformacion(g.posicion, g.rotacion, g.escala))
-                .unwrap_or_else(Matrix4::identity);
-            let modelo = matriz_grupo * matriz_forma;
+            let modelo = matriz_forma_poseida(forma, escena.grupos, &deformaciones);
             let params = parametros(forma.material, forma.transparencia);
             self.plan.push(PlanForma {
                 modelo,
@@ -1106,6 +1112,30 @@ fn matriz_mundo(
     cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
     en_curso: &mut HashSet<IdHueso>,
 ) -> Matrix4<f32> {
+    matriz_mundo_con(rig, id, false, cache, en_curso)
+}
+
+/// Igual que [`matriz_mundo`] pero con la pose de reposo (bind) de cada hueso.
+///
+/// Los huesos sin entrada de reposo usan su pose actual, así que no se
+/// deforman. Las cachés de la pose actual y de la de reposo no se pueden
+/// compartir: son matrices distintas para el mismo id.
+fn matriz_mundo_reposo(
+    rig: &RigData,
+    id: IdHueso,
+    cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
+    en_curso: &mut HashSet<IdHueso>,
+) -> Matrix4<f32> {
+    matriz_mundo_con(rig, id, true, cache, en_curso)
+}
+
+fn matriz_mundo_con(
+    rig: &RigData,
+    id: IdHueso,
+    usar_reposo: bool,
+    cache: &mut std::collections::HashMap<IdHueso, Matrix4<f32>>,
+    en_curso: &mut HashSet<IdHueso>,
+) -> Matrix4<f32> {
     if let Some(m) = cache.get(&id) {
         return *m;
     }
@@ -1116,14 +1146,127 @@ fn matriz_mundo(
         return Matrix4::identity();
     }
     let base = match hueso.padre {
-        Some(padre) if padre != id => matriz_mundo(rig, padre, cache, en_curso),
+        Some(padre) if padre != id => matriz_mundo_con(rig, padre, usar_reposo, cache, en_curso),
         _ => Matrix4::identity(),
     };
-    let local = matriz_de_transformacion(hueso.posicion, hueso.rotacion, [1.0; 3]);
+    let (posicion, rotacion) = if usar_reposo {
+        rig.reposo_de(id)
+            .map(|r| (r.posicion, r.rotacion))
+            .unwrap_or((hueso.posicion, hueso.rotacion))
+    } else {
+        (hueso.posicion, hueso.rotacion)
+    };
+    let local = matriz_de_transformacion(posicion, rotacion, [1.0; 3]);
     let resultado = base * local;
     en_curso.remove(&id);
     cache.insert(id, resultado);
     resultado
+}
+
+/// Deformación rígida que aplica un hueso a la forma o grupo que controla.
+///
+/// La matriz lleva del espacio de reposo (bind) al de la pose actual, así que
+/// la pieza se mueve entera con el hueso, sin deformarse por vértice. Un hueso
+/// quieto produce la identidad.
+#[derive(Clone, Copy, Debug)]
+pub struct DeformacionElemento {
+    /// Forma o grupo controlado por el hueso.
+    pub elemento: IdElemento,
+    /// Matriz que hay que aplicar delante de la transformación de la pieza.
+    pub matriz: Matrix4<f32>,
+}
+
+/// Calcula la deformación rígida de cada hueso que controla una pieza.
+///
+/// Solo aparecen los huesos con `elemento`; los estructurales (y el corazón
+/// sin pieza) no deforman nada por sí mismos, aunque su movimiento se nota en
+/// los hijos porque entra en sus matrices de mundo.
+pub fn deformaciones_rigidas(rig: &RigData) -> Vec<DeformacionElemento> {
+    let mut cache_actual = std::collections::HashMap::new();
+    let mut cache_reposo = std::collections::HashMap::new();
+    let mut deformaciones = Vec::new();
+    for hueso in &rig.huesos {
+        let Some(elemento) = hueso.elemento else {
+            continue;
+        };
+        let actual = matriz_mundo(rig, hueso.id, &mut cache_actual, &mut HashSet::new());
+        let reposo = matriz_mundo_reposo(rig, hueso.id, &mut cache_reposo, &mut HashSet::new());
+        let Some(inversa) = reposo.try_inverse() else {
+            continue;
+        };
+        deformaciones.push(DeformacionElemento {
+            elemento,
+            matriz: actual * inversa,
+        });
+    }
+    deformaciones
+}
+
+/// Calcula la pose de reposo que deja un hueso justo donde está ahora.
+///
+/// Se usa al crear un hueso colgando de un padre que ya está posado: la
+/// posición local actual se mide contra la pose **actual** del padre, pero el
+/// reposo tiene que medirse contra su pose **de reposo**. Sin este ajuste,
+/// «Volver al reposo» movería el hueso nuevo a otro sitio.
+pub fn reposo_desde_actual(rig: &RigData, id: IdHueso) -> Option<ReposoHueso> {
+    let hueso = rig.hueso(id)?;
+    let actual = matriz_mundo(
+        rig,
+        id,
+        &mut std::collections::HashMap::new(),
+        &mut HashSet::new(),
+    );
+    let base = match hueso.padre {
+        Some(padre) if padre != id => matriz_mundo_reposo(
+            rig,
+            padre,
+            &mut std::collections::HashMap::new(),
+            &mut HashSet::new(),
+        ),
+        _ => Matrix4::identity(),
+    };
+    let local = base.try_inverse()? * actual;
+    let posicion = local.column(3);
+    let giro = Rotation3::from_matrix_unchecked(local.fixed_slice::<3, 3>(0, 0).into_owned());
+    let rotacion = UnitQuaternion::from_rotation_matrix(&giro).euler_angles();
+    let valores = [
+        posicion.x, posicion.y, posicion.z, rotacion.0, rotacion.1, rotacion.2,
+    ];
+    if !valores.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(ReposoHueso {
+        id,
+        posicion: [posicion.x, posicion.y, posicion.z],
+        rotacion: [rotacion.0, rotacion.1, rotacion.2],
+    })
+}
+
+/// Matriz de modelo de una forma con la deformación rígida del rig aplicada.
+///
+/// Un hueso puede controlar la forma directamente o su grupo. El hueso de la
+/// forma manda, así que una pieza nunca se deforma dos veces. Sin hueso no hay
+/// deformación: la forma se queda donde está guardada.
+pub fn matriz_forma_poseida(
+    forma: &FormaData,
+    grupos: &[GrupoData],
+    deformaciones: &[DeformacionElemento],
+) -> Matrix4<f32> {
+    let buscar = |elemento: IdElemento| {
+        deformaciones
+            .iter()
+            .find(|d| d.elemento == elemento)
+            .map(|d| d.matriz)
+    };
+    let matriz_forma = matriz_de_transformacion(forma.posicion, forma.rotacion, [1.0; 3]);
+    let grupo = forma.grupo.and_then(|g| grupos.get(g));
+    let matriz_grupo = grupo
+        .map(|g| matriz_de_transformacion(g.posicion, g.rotacion, g.escala))
+        .unwrap_or_else(Matrix4::identity);
+    let deformacion = buscar(forma.id)
+        .or_else(|| grupo.and_then(|g| buscar(g.id)))
+        .unwrap_or_else(Matrix4::identity);
+    deformacion * matriz_grupo * matriz_forma
 }
 
 /// Rotación mínima que lleva el eje Y local a `direccion` (unitaria).
@@ -1519,6 +1662,7 @@ mod tests {
                 },
             ],
             siguiente_id: 3,
+            reposo: Vec::new(),
         };
 
         let segmentos = segmentos_rig(&rig);
@@ -1527,6 +1671,220 @@ mod tests {
         assert_eq!(segmentos[0], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         // Hijo: su posición es relativa al padre, que está en el origen.
         assert_eq!(segmentos[1], [1.0, 2.0, 3.0, 1.0, 2.5, 3.0]);
+    }
+
+    fn cerca(a: Point3<f32>, b: [f32; 3]) -> bool {
+        (a.x - b[0]).abs() < 1e-5 && (a.y - b[1]).abs() < 1e-5 && (a.z - b[2]).abs() < 1e-5
+    }
+
+    #[test]
+    fn un_hueso_quieto_no_deforma_la_pieza() {
+        use simplified_core::{HuesoData, ReposoHueso};
+
+        let rig = RigData {
+            huesos: vec![HuesoData {
+                id: 1,
+                elemento: Some(10),
+                posicion: [2.0, 0.0, 0.0],
+                ..Default::default()
+            }],
+            siguiente_id: 2,
+            reposo: vec![ReposoHueso {
+                id: 1,
+                posicion: [2.0, 0.0, 0.0],
+                rotacion: [0.0; 3],
+            }],
+        };
+        let deformaciones = deformaciones_rigidas(&rig);
+        assert_eq!(deformaciones.len(), 1);
+        assert_eq!(deformaciones[0].elemento, 10);
+        let punto = deformaciones[0]
+            .matriz
+            .transform_point(&Point3::new(5.0, 6.0, 7.0));
+        assert!(
+            cerca(punto, [5.0, 6.0, 7.0]),
+            "la matriz debe ser la identidad"
+        );
+    }
+
+    #[test]
+    fn mover_un_hueso_desplaza_su_pieza() {
+        use simplified_core::{HuesoData, ReposoHueso};
+
+        let rig = RigData {
+            huesos: vec![HuesoData {
+                id: 1,
+                elemento: Some(10),
+                posicion: [0.0; 3],
+                ..Default::default()
+            }],
+            siguiente_id: 2,
+            reposo: vec![ReposoHueso {
+                id: 1,
+                posicion: [0.0; 3],
+                rotacion: [0.0; 3],
+            }],
+        };
+        let mut rig = rig;
+        rig.huesos[0].posicion = [3.0, 0.0, -1.0];
+
+        let deformaciones = deformaciones_rigidas(&rig);
+        let punto = deformaciones[0].matriz.transform_point(&Point3::origin());
+        assert!(cerca(punto, [3.0, 0.0, -1.0]), "la pieza sigue al hueso");
+    }
+
+    #[test]
+    fn la_deformacion_de_un_hijo_incluye_el_movimiento_del_padre() {
+        use simplified_core::{HuesoData, ReposoHueso};
+
+        let mut rig = RigData {
+            huesos: vec![
+                HuesoData {
+                    id: 1,
+                    padre: None,
+                    elemento: None,
+                    ..Default::default()
+                },
+                HuesoData {
+                    id: 2,
+                    padre: Some(1),
+                    elemento: Some(20),
+                    posicion: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+            ],
+            siguiente_id: 3,
+            reposo: vec![
+                ReposoHueso {
+                    id: 1,
+                    posicion: [0.0; 3],
+                    rotacion: [0.0; 3],
+                },
+                ReposoHueso {
+                    id: 2,
+                    posicion: [1.0, 0.0, 0.0],
+                    rotacion: [0.0; 3],
+                },
+            ],
+        };
+        // La raíz se mueve; el hijo no ha cambiado respecto a su padre.
+        rig.huesos[0].posicion = [0.0, 0.0, 5.0];
+
+        let deformaciones = deformaciones_rigidas(&rig);
+        assert_eq!(deformaciones.len(), 1, "solo el hijo controla una pieza");
+        let punto = deformaciones[0]
+            .matriz
+            .transform_point(&Point3::new(1.0, 0.0, 0.0));
+        assert!(
+            cerca(punto, [1.0, 0.0, 5.0]),
+            "el hijo hereda el movimiento"
+        );
+    }
+
+    #[test]
+    fn una_forma_en_un_grupo_se_mueve_con_el_hueso_del_grupo() {
+        use simplified_core::{FormaData, FormaTipo, GrupoData};
+
+        let grupo = GrupoData {
+            id: 10,
+            posicion: [0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        let mut forma = FormaData::new(FormaTipo::Cubo, 8, "Dentro".into());
+        forma.id = 11;
+        forma.grupo = Some(0);
+        forma.posicion = [1.0, 0.0, 0.0];
+
+        let deformaciones = vec![DeformacionElemento {
+            elemento: 10,
+            matriz: Matrix4::new_translation(&Vector3::new(0.0, 0.0, 2.0)),
+        }];
+        let modelo = matriz_forma_poseida(&forma, &[grupo], &deformaciones);
+        let origen = modelo.transform_point(&Point3::origin());
+        assert!(cerca(origen, [1.0, 1.0, 2.0]));
+    }
+
+    #[test]
+    fn el_reposo_de_un_hueso_creado_sobre_un_padre_posado_lo_deja_quieto() {
+        use simplified_core::{HuesoData, ReposoHueso};
+
+        let mut rig = RigData {
+            huesos: vec![
+                HuesoData {
+                    id: 1,
+                    padre: None,
+                    ..Default::default()
+                },
+                HuesoData {
+                    id: 2,
+                    padre: Some(1),
+                    posicion: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+            ],
+            siguiente_id: 3,
+            reposo: vec![
+                ReposoHueso {
+                    id: 1,
+                    posicion: [0.0; 3],
+                    rotacion: [0.0; 3],
+                },
+                ReposoHueso {
+                    id: 2,
+                    posicion: [0.0, 1.0, 0.0],
+                    rotacion: [0.0; 3],
+                },
+            ],
+        };
+        // La raíz se mueve 5 en Y. El hueso nuevo sale de la punta del hijo,
+        // que ahora está en y=6, y llega a y=7.
+        rig.huesos[0].posicion = [0.0, 5.0, 0.0];
+        let mut nuevo = hueso_entre(&rig, 2, [0.0, 6.0, 0.0], [0.0, 7.0, 0.0], "Nuevo".into())
+            .expect("el hueso debería crearse");
+        nuevo.id = rig.nuevo_id();
+        let id = nuevo.id;
+        rig.huesos.push(nuevo);
+        rig.reposo
+            .push(reposo_desde_actual(&rig, id).expect("reposo del hueso nuevo"));
+
+        // Al volver al reposo la raíz sube al origen, pero el hueso nuevo se
+        // queda donde se dibujó (y=6), no encima del padre.
+        assert!(rig.volver_al_reposo());
+        let cabeza = cabeza_hueso(&rig, id).expect("cabeza del hueso nuevo");
+        assert!(
+            (cabeza[1] - 6.0).abs() < 1e-4,
+            "la cabeza quedó en {cabeza:?}"
+        );
+    }
+
+    #[test]
+    fn el_hueso_de_la_forma_manda_sobre_el_del_grupo() {
+        use simplified_core::{FormaData, FormaTipo, GrupoData};
+
+        let grupo = GrupoData {
+            id: 10,
+            posicion: [0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        let mut forma = FormaData::new(FormaTipo::Cubo, 8, "Dentro".into());
+        forma.id = 11;
+        forma.grupo = Some(0);
+        forma.posicion = [1.0, 0.0, 0.0];
+
+        let deformaciones = vec![
+            DeformacionElemento {
+                elemento: 10,
+                matriz: Matrix4::new_translation(&Vector3::new(0.0, 0.0, 2.0)),
+            },
+            DeformacionElemento {
+                elemento: 11,
+                matriz: Matrix4::new_translation(&Vector3::new(0.0, 5.0, 0.0)),
+            },
+        ];
+        let modelo = matriz_forma_poseida(&forma, &[grupo], &deformaciones);
+        let origen = modelo.transform_point(&Point3::origin());
+        // Se aplica solo el hueso de la forma, no los dos.
+        assert!(cerca(origen, [1.0, 6.0, 0.0]));
     }
 
     #[test]
@@ -1559,6 +1917,7 @@ mod tests {
                 largo: 0.0,
             }],
             siguiente_id: 2,
+            reposo: Vec::new(),
         }
     }
 

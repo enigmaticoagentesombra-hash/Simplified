@@ -1493,6 +1493,10 @@ impl UiApp {
                 grupos: &st.grupos,
                 tex_size: st.tex_size,
                 activa: st.forma_activa,
+                // El modelador enseña y edita la pose de reposo: si aplicara
+                // la pose del rig, los clics caerían en otro sitio que las
+                // formas guardadas.
+                rig: None,
             };
             match visor.lock() {
                 Ok(mut renderer) => renderer.sincronizar(&gl, escena, reconstruir),

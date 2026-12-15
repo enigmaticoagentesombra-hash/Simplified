@@ -69,13 +69,14 @@ pub type IdHueso = u64;
 
 /// Un hueso del esqueleto.
 ///
-/// La transformación (`posicion`, `rotacion`) es la **pose de reposo** y se
+/// La transformación (`posicion`, `rotacion`) es la **pose actual** y se
 /// guarda en el espacio del hueso padre. El `elemento` dice qué forma o grupo
 /// mueve este hueso; como los ids de formas y grupos son únicos entre sí, no
 /// hace falta distinguir el tipo.
 ///
-/// La animación todavía no existe: en el hito H3 solo se crea y edita el rig.
-/// Las claves de pose se añadirán en H4.
+/// La **pose de reposo** (bind) no se guarda aquí: vive en `RigData::reposo`
+/// y es la referencia contra la que se calcula la deformación rígida. Al
+/// arrastrar un hueso se edita la pose actual; la malla se mueve con ella.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HuesoData {
     /// Identificador estable del hueso.
@@ -126,6 +127,19 @@ fn siguiente_id_hueso_por_defecto() -> IdHueso {
     1
 }
 
+/// Transformación de un hueso en la **pose de reposo** (bind).
+///
+/// Es la referencia contra la que se mide la pose actual para deformar la
+/// malla de forma rígida: cada pieza se mueve entera con su hueso, sin
+/// deformarla por vértice. Si un hueso no tiene entrada aquí se usa su
+/// transformación actual, así un proyecto antiguo se abre sin deformarse.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReposoHueso {
+    pub id: IdHueso,
+    pub posicion: [f32; 3],
+    pub rotacion: [f32; 3],
+}
+
 /// Esqueleto del proyecto.
 ///
 /// En H3 se crea automáticamente: una raíz en el origen y un hueso por cada
@@ -138,6 +152,13 @@ pub struct RigData {
     /// Último id de hueso repartido + 1.
     #[serde(default = "siguiente_id_hueso_por_defecto")]
     pub siguiente_id: IdHueso,
+    /// Pose de reposo de cada hueso, usada para la deformación rígida.
+    ///
+    /// Los huesos que no aparezcan aquí usan su pose actual como reposo, así
+    /// que no se deforman. `capturar_reposo` la fija a la pose actual y
+    /// `volver_al_reposo` devuelve el esqueleto a ella.
+    #[serde(default)]
+    pub reposo: Vec<ReposoHueso>,
 }
 
 impl Default for RigData {
@@ -145,6 +166,7 @@ impl Default for RigData {
         Self {
             huesos: Vec::new(),
             siguiente_id: 1,
+            reposo: Vec::new(),
         }
     }
 }
@@ -155,7 +177,8 @@ impl RigData {
     /// Hay una raíz en el origen y, colgando de ella, un hueso por grupo. Las
     /// formas que no pertenecen a ningún grupo reciben su propio hueso para
     /// que también se puedan animar. Los huesos se colocan en la posición y
-    /// rotación de reposo del grupo o la forma.
+    /// rotación del grupo o la forma, y esa misma pose se guarda como reposo:
+    /// el rig nace sin deformar la malla.
     pub fn automatico(formas: &[FormaData], grupos: &[GrupoData]) -> Self {
         use std::collections::HashSet;
 
@@ -207,15 +230,98 @@ impl RigData {
             siguiente += 1;
         }
 
-        Self {
+        let mut rig = Self {
             huesos,
             siguiente_id: siguiente,
-        }
+            reposo: Vec::new(),
+        };
+        rig.capturar_reposo();
+        rig
     }
 
     /// Busca un hueso por su id.
     pub fn hueso(&self, id: IdHueso) -> Option<&HuesoData> {
         self.huesos.iter().find(|h| h.id == id)
+    }
+
+    /// Busca la pose de reposo de un hueso.
+    pub fn reposo_de(&self, id: IdHueso) -> Option<&ReposoHueso> {
+        self.reposo.iter().find(|r| r.id == id)
+    }
+
+    /// Fija la pose de reposo actual como referencia de la deformación.
+    ///
+    /// Se usa al crear un rig automático. Un hueso nuevo sobre un padre ya
+    /// posado se ajusta en el animador con `reposo_desde_actual`, porque su
+    /// reposo tiene que medirse contra el reposo del padre.
+    pub fn capturar_reposo(&mut self) {
+        self.reposo = self
+            .huesos
+            .iter()
+            .map(|h| ReposoHueso {
+                id: h.id,
+                posicion: h.posicion,
+                rotacion: h.rotacion,
+            })
+            .collect();
+    }
+
+    /// Deja `reposo` coherente con la lista de huesos.
+    ///
+    /// Quita entradas de huesos que ya no existen y añade las que falten con
+    /// la pose actual (sin deformación). Devuelve `true` si cambió algo.
+    pub fn asegurar_reposo(&mut self) -> bool {
+        let ids: std::collections::HashSet<IdHueso> = self.huesos.iter().map(|h| h.id).collect();
+        let antes = self.reposo.len();
+        let mut vistos = std::collections::HashSet::new();
+        self.reposo
+            .retain(|r| ids.contains(&r.id) && vistos.insert(r.id));
+        let mut cambiado = self.reposo.len() != antes;
+        let faltan: Vec<ReposoHueso> = self
+            .huesos
+            .iter()
+            .filter(|h| !vistos.contains(&h.id))
+            .map(|h| ReposoHueso {
+                id: h.id,
+                posicion: h.posicion,
+                rotacion: h.rotacion,
+            })
+            .collect();
+        if !faltan.is_empty() {
+            self.reposo.extend(faltan);
+            cambiado = true;
+        }
+        cambiado
+    }
+
+    /// Devuelve el esqueleto a la pose de reposo. Devuelve `true` si cambió
+    /// alguna transformación.
+    pub fn volver_al_reposo(&mut self) -> bool {
+        let reposo: std::collections::HashMap<IdHueso, ([f32; 3], [f32; 3])> = self
+            .reposo
+            .iter()
+            .map(|r| (r.id, (r.posicion, r.rotacion)))
+            .collect();
+        let mut cambiado = false;
+        for hueso in &mut self.huesos {
+            let Some((posicion, rotacion)) = reposo.get(&hueso.id) else {
+                continue;
+            };
+            if hueso.posicion != *posicion || hueso.rotacion != *rotacion {
+                hueso.posicion = *posicion;
+                hueso.rotacion = *rotacion;
+                cambiado = true;
+            }
+        }
+        cambiado
+    }
+
+    /// ¿La pose actual es distinta de la de reposo?
+    pub fn pose_distinta_del_reposo(&self) -> bool {
+        self.huesos.iter().any(|h| {
+            self.reposo_de(h.id)
+                .is_some_and(|r| h.posicion != r.posicion || h.rotacion != r.rotacion)
+        })
     }
 
     /// Busca un hueso por su id para editarlo.
@@ -252,12 +358,21 @@ impl RigData {
     ///
     /// Al abrir un proyecto se llama junto a `ProjectData::normalizar_ids`:
     /// un archivo retocado a mano (o un rig creado por una versión anterior)
-    /// nunca puede dejar dos huesos con el mismo id.
+    /// nunca puede dejar dos huesos con el mismo id. La pose de reposo se
+    /// remapea con los ids nuevos y se completan las entradas que falten.
     pub fn normalizar_ids(&mut self) -> bool {
         let maximo = self.huesos.iter().map(|h| h.id).max().unwrap_or(0);
         let mut siguiente = self.siguiente_id.max(maximo.saturating_add(1)).max(1);
         let mut usados = std::collections::HashSet::new();
         let mut cambiado = false;
+
+        // El reposo se asocia por índice de hueso para sobrevivir a un cambio
+        // de id (por ejemplo, dos huesos que llegaban con el mismo).
+        let reposo_por_indice: Vec<Option<ReposoHueso>> = self
+            .huesos
+            .iter()
+            .map(|h| self.reposo_de(h.id).cloned())
+            .collect();
 
         for hueso in &mut self.huesos {
             if hueso.id != 0 && usados.insert(hueso.id) {
@@ -266,6 +381,24 @@ impl RigData {
             hueso.id = siguiente;
             usados.insert(siguiente);
             siguiente += 1;
+            cambiado = true;
+        }
+
+        self.reposo = self
+            .huesos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hueso)| {
+                reposo_por_indice
+                    .get(i)
+                    .and_then(|r| r.clone())
+                    .map(|mut r| {
+                        r.id = hueso.id;
+                        r
+                    })
+            })
+            .collect();
+        if self.asegurar_reposo() {
             cambiado = true;
         }
 
@@ -1182,6 +1315,52 @@ mod tests {
                 .all(|h| h.padre.is_none_or(|p| rig.hueso(p).is_some())),
             "todos los padres existen"
         );
+        // El rig automático nace sin deformación: su reposo es la pose actual.
+        assert_eq!(rig.reposo.len(), rig.huesos.len());
+        assert!(rig.huesos.iter().all(|h| rig.reposo_de(h.id).is_some()));
+        assert!(!rig.pose_distinta_del_reposo());
+    }
+
+    #[test]
+    fn volver_al_reposo_restaura_la_pose() {
+        let mut grupo = GrupoData::new();
+        grupo.id = 10;
+        grupo.posicion = [0.0, 1.0, 0.0];
+        let rig = RigData::automatico(&[], &[grupo]);
+        let mut rig = rig;
+        let id = rig.huesos[1].id;
+
+        rig.huesos[1].posicion = [3.0, 4.0, 5.0];
+        rig.huesos[1].rotacion = [0.5, 0.0, 0.0];
+        assert!(rig.pose_distinta_del_reposo());
+        assert!(rig.volver_al_reposo());
+        assert_eq!(rig.huesos[1].posicion, [0.0, 1.0, 0.0]);
+        assert_eq!(rig.huesos[1].rotacion, [0.0; 3]);
+        assert!(!rig.pose_distinta_del_reposo());
+        assert_eq!(rig.huesos[1].id, id);
+    }
+
+    #[test]
+    fn asegurar_reposo_quita_huerfanos_y_completa_los_que_faltan() {
+        let mut rig = RigData {
+            siguiente_id: 3,
+            huesos: vec![HuesoData {
+                id: 2,
+                posicion: [1.0, 2.0, 3.0],
+                ..Default::default()
+            }],
+            reposo: vec![ReposoHueso {
+                id: 99,
+                posicion: [9.0; 3],
+                rotacion: [9.0; 3],
+            }],
+        };
+        assert!(rig.asegurar_reposo());
+        assert_eq!(rig.reposo.len(), 1);
+        assert_eq!(rig.reposo[0].id, 2);
+        assert_eq!(rig.reposo[0].posicion, [1.0, 2.0, 3.0]);
+        // Una segunda pasada no cambia nada.
+        assert!(!rig.asegurar_reposo());
     }
 
     #[test]
@@ -1215,11 +1394,33 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            reposo: Vec::new(),
         };
         assert!(rig.normalizar_ids());
         let ids: std::collections::HashSet<_> = rig.huesos.iter().map(|h| h.id).collect();
         assert_eq!(ids.len(), 3);
         assert!(rig.huesos.iter().all(|h| h.id != 0));
         assert_eq!(rig.siguiente_id, 8);
+    }
+
+    #[test]
+    fn normalizar_el_rig_remap_la_pose_de_reposo() {
+        let mut rig = RigData {
+            siguiente_id: 1,
+            huesos: vec![HuesoData {
+                id: 0,
+                posicion: [1.0, 0.0, 0.0],
+                ..Default::default()
+            }],
+            reposo: vec![ReposoHueso {
+                id: 0,
+                posicion: [2.0, 0.0, 0.0],
+                rotacion: [0.0; 3],
+            }],
+        };
+        rig.normalizar_ids();
+        let id = rig.huesos[0].id;
+        assert_ne!(id, 0);
+        assert_eq!(rig.reposo_de(id).map(|r| r.posicion), Some([2.0, 0.0, 0.0]));
     }
 }

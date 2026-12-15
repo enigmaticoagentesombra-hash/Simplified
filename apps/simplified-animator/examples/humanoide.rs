@@ -23,7 +23,9 @@ use simplified_core::{
     mallas_forma,
 };
 use simplified_io::{ProjectData, VERSION_PROYECTO, exportar_glb, importar_glb};
-use simplified_render::{cabeza_hueso, cola_hueso, hueso_entre};
+use simplified_render::{
+    cabeza_hueso, cola_hueso, deformaciones_rigidas, hueso_entre, mover_hueso,
+};
 use std::path::{Path, PathBuf};
 
 /// Resolución de la textura plana de cada cara.
@@ -393,6 +395,9 @@ fn construir(con_rig: bool) -> ProjectData {
                 Some(id_pie[i]),
             );
         }
+        // La pose actual del esqueleto es también la de reposo: al abrir el
+        // archivo el modelo se ve tal cual y los huesos empiezan sin deformar.
+        rig.capturar_reposo();
     }
 
     ProjectData {
@@ -567,6 +572,63 @@ fn verificar(ruta: &Path, huesos_esperados: usize) -> ProjectData {
         let punta = cola_hueso(&data.rig, pie_id).expect("punta del pie");
         assert!((punta[1] + 1.83).abs() < 1e-3, "pie en {punta:?}");
         assert!((punta[2] - 0.40).abs() < 1e-3, "pie en {punta:?}");
+
+        // Al abrir, la pose de reposo está completa y no deforma nada.
+        assert_eq!(data.rig.reposo.len(), data.rig.huesos.len());
+        assert!(!data.rig.pose_distinta_del_reposo());
+        assert!(
+            deformaciones_rigidas(&data.rig).iter().all(|d| {
+                (0..3).all(|i| d.matriz[(i, 3)].abs() < 1e-5)
+                    && (0..3).all(|i| (d.matriz[(i, i)] - 1.0).abs() < 1e-5)
+            }),
+            "sin mover los huesos, la matriz debe ser la identidad"
+        );
+
+        // Mover un hueso del brazo desplaza su pieza y no la cabeza.
+        let mut posado = data.clone();
+        let brazo = posado
+            .rig
+            .huesos
+            .iter()
+            .find(|h| h.nombre == "Brazo der.")
+            .cloned()
+            .expect("hueso Brazo der.");
+        let origen = cabeza_hueso(&posado.rig, brazo.id).expect("cabeza del brazo");
+        assert!(
+            mover_hueso(
+                &mut posado.rig,
+                brazo.id,
+                [origen[0], origen[1], origen[2] + 0.2]
+            ),
+            "el hueso del brazo debería moverse"
+        );
+        let deformaciones = deformaciones_rigidas(&posado.rig);
+        let grupo_brazo = brazo.elemento.expect("el brazo mueve un grupo");
+        let matriz_brazo = deformaciones
+            .iter()
+            .find(|d| d.elemento == grupo_brazo)
+            .map(|d| d.matriz)
+            .expect("deformación del brazo");
+        assert!(
+            (matriz_brazo[(2, 3)] - 0.2).abs() < 1e-3,
+            "el brazo debería moverse 0.2 en Z"
+        );
+        let grupo_cabeza = posado
+            .rig
+            .huesos
+            .iter()
+            .find(|h| h.nombre == "Cabeza")
+            .and_then(|h| h.elemento)
+            .expect("el hueso Cabeza mueve un grupo");
+        let matriz_cabeza = deformaciones
+            .iter()
+            .find(|d| d.elemento == grupo_cabeza)
+            .map(|d| d.matriz)
+            .expect("deformación de la cabeza");
+        assert!(
+            matriz_cabeza[(2, 3)].abs() < 1e-3,
+            "la cabeza no debería moverse con el brazo"
+        );
     }
 
     data

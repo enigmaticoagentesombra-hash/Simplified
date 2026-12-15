@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Cada vez que cambie el esquema de `ProjectData` o de sus formas hay que
 /// subir este número y añadir el paso correspondiente en `migrar_extras`.
-pub const VERSION_PROYECTO: u32 = 8;
+pub const VERSION_PROYECTO: u32 = 9;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectData {
@@ -820,6 +820,12 @@ fn migrar_extras(extras: &mut serde_json::Value) -> Result<Option<u32>, String> 
         rig.entry("huesos").or_insert(serde_json::json!([]));
         rig.entry("siguiente_id").or_insert(serde_json::json!(1));
     }
+    // v9 añadió la pose de reposo (bind) del rig para la deformación rígida.
+    // Las entradas se completan después de deserializar con la pose actual,
+    // así que un proyecto antiguo se abre sin deformación.
+    if let Some(rig) = obj.get_mut("rig").and_then(|v| v.as_object_mut()) {
+        rig.entry("reposo").or_insert(serde_json::json!([]));
+    }
     let tex_size = obj
         .get("tex_size")
         .and_then(|v| v.as_u64())
@@ -1247,11 +1253,38 @@ mod tests {
             &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
         );
 
-        let data = importar_glb(&path).expect("un proyecto v7 debe migrar a v8");
+        let data = importar_glb(&path).expect("un proyecto v7 debe migrar a la versión actual");
         assert_eq!(data.migrado_desde, Some(7));
         assert_eq!(data.version_proyecto, VERSION_PROYECTO);
         assert!(data.rig.huesos.is_empty());
         assert_eq!(data.rig.siguiente_id, 1);
+    }
+
+    #[test]
+    fn v8_gana_la_pose_de_reposo_al_migrar() {
+        let mut proyecto = proyecto_de_prueba();
+        proyecto.rig = RigData::automatico(&proyecto.formas, &proyecto.grupos);
+        assert!(!proyecto.rig.reposo.is_empty());
+
+        let mut extras = serde_json::to_value(&proyecto).unwrap();
+        extras["version_proyecto"] = serde_json::json!(8);
+        // Un archivo v8 guardaba los huesos, pero no su pose de reposo.
+        extras["rig"].as_object_mut().unwrap().remove("reposo");
+
+        let path = ruta("v8_sin_reposo.glb");
+        escribir_glb_json(
+            &path,
+            &serde_json::json!({"asset": {"version": "2.0"}, "extras": extras}),
+        );
+
+        let data = importar_glb(&path).expect("un proyecto v8 debe migrar a la versión actual");
+        assert_eq!(data.migrado_desde, Some(8));
+        assert_eq!(data.version_proyecto, VERSION_PROYECTO);
+        assert_eq!(data.rig.reposo.len(), data.rig.huesos.len());
+        assert!(
+            !data.rig.pose_distinta_del_reposo(),
+            "la pose actual pasa a ser el reposo, sin deformar"
+        );
     }
 
     #[test]
@@ -1319,7 +1352,7 @@ mod tests {
         assert!(data.animaciones.is_empty());
         assert_eq!(
             json_de_glb(&path)["extras"]["rig"],
-            serde_json::json!({ "huesos": [], "siguiente_id": 1 })
+            serde_json::json!({ "huesos": [], "siguiente_id": 1, "reposo": [] })
         );
     }
 

@@ -13,7 +13,9 @@ reconocible: cabeza, tronco, brazos, manos, piernas y pies.
 
 Cada parte del cuerpo es un **grupo**, así que el modelador las trata como
 unidades y el animador puede apuntar a ellas con el campo `elemento` de cada
-hueso.
+hueso. El esqueleto guarda además su **pose de reposo** (bind): al abrirlo se
+ve tal cual y, en cuanto arrastras un hueso en el animador, su parte del
+cuerpo se mueve entera con él. **Volver al reposo** recupera la forma original.
 
 ### Abrirlo
 
@@ -30,8 +32,9 @@ cargo run --offline --example humanoide -p simplified-animator
 ```
 
 El ejemplo escribe los dos `.glb` en esta carpeta, los reabre y comprueba que
-las formas, los grupos, la jerarquía de huesos y las articulaciones están
-completas. También acepta otra carpeta como primer argumento:
+las formas, los grupos, la jerarquía de huesos, las articulaciones y la pose de
+reposo están completas. Además mueve un brazo en memoria para verificar que su
+parte se desplaza y la cabeza no. Acepta otra carpeta como primer argumento:
 
 ```bash
 cargo run --offline --example humanoide -p simplified-animator /tmp/pruebas
